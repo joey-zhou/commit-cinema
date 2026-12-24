@@ -4,6 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  buildGitHubActionYaml,
+  buildShareUrl,
+  loadGitHubRepoTimeline,
+  normalizeSinceParam,
+  parseGitHubRepoInput,
+  parseLinkNextUrl,
+} from "../src/client/githubLoader.js";
+import {
   GitLogStreamParser,
   parseGitRepository,
   parseTrailers,
@@ -326,5 +334,196 @@ describe("GitLogStreamParser & parseTrailers", () => {
       rmSync(emptyRepo, { recursive: true, force: true });
       rmSync(nonRepo, { recursive: true, force: true });
     }
+  });
+});
+
+describe("GitHub REST online loader", () => {
+  it("parses GitHub repo inputs, normalizes since dates, parses Link pagination, and strips tokens from share URLs", () => {
+    expect(parseGitHubRepoInput("78/xiaozhi-esp32")).toEqual({
+      owner: "78",
+      repo: "xiaozhi-esp32",
+      fullName: "78/xiaozhi-esp32",
+    });
+    expect(parseGitHubRepoInput("https://github.com/anomalyco/opencode.git")).toEqual({
+      owner: "anomalyco",
+      repo: "opencode",
+      fullName: "anomalyco/opencode",
+    });
+    expect(parseGitHubRepoInput("https://github.com/openai/codex/tree/main/codex-rs")).toEqual({
+      owner: "openai",
+      repo: "codex",
+      fullName: "openai/codex",
+    });
+    expect(parseGitHubRepoInput("git@github.com:joey-zhou/commit-cinema.git")).toEqual({
+      owner: "joey-zhou",
+      repo: "commit-cinema",
+      fullName: "joey-zhou/commit-cinema",
+    });
+    expect(parseGitHubRepoInput("https://gitlab.com/foo/bar")).toBeNull();
+    expect(parseGitHubRepoInput("only-one-segment")).toBeNull();
+    expect(parseGitHubRepoInput("owner/..")).toBeNull();
+    expect(parseGitHubRepoInput("")).toBeNull();
+
+    expect(normalizeSinceParam("2026-01-01")).toBe("2026-01-01T00:00:00Z");
+    expect(normalizeSinceParam("2026-02-31")).toBeUndefined();
+    expect(normalizeSinceParam("not-a-date")).toBeUndefined();
+
+    expect(
+      parseLinkNextUrl(
+        '<https://api.github.com/repositories/1/commits?per_page=100&page=2>; rel="next", <https://api.github.com/repositories/1/commits?per_page=100&page=5>; rel="last"',
+      ),
+    ).toBe("https://api.github.com/repositories/1/commits?per_page=100&page=2");
+    expect(parseLinkNextUrl('<https://api.github.com/prev>; rel="prev"')).toBeNull();
+
+    const share = buildShareUrl("https://joey-zhou.github.io/commit-cinema/?token=secret#frag", {
+      repo: "78/xiaozhi-esp32",
+      since: "2026-01-01",
+      aspect: "9:16",
+    });
+    expect(share).toBe(
+      "https://joey-zhou.github.io/commit-cinema/?repo=78%2Fxiaozhi-esp32&since=2026-01-01&aspect=9%3A16",
+    );
+
+    const yaml = buildGitHubActionYaml({
+      since: "2026-01-01",
+      aspect: "9:16",
+      theme: "cyber-amber",
+    });
+    expect(yaml).toContain("joey-zhou/commit-cinema@v0.3.0");
+    expect(yaml).toContain("since: 2026-01-01");
+    expect(yaml).toContain('aspect: "9:16"');
+    expect(yaml).toContain("theme: cyber-amber");
+  });
+
+  it("fetches paginated commits, matches tags, reuses AI attribution, and seeds tree paths under low rate limit", async () => {
+    const requestedUrls: string[] = [];
+    const seenAuthHeaders: Array<string | null> = [];
+
+    const makeJsonRes = (body: unknown, headers: Record<string, string> = {}, status = 200): Response =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json", ...headers },
+      });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(url);
+      const auth = new Headers(init?.headers).get("authorization");
+      seenAuthHeaders.push(auth);
+
+      if (url.includes("/commits?per_page=100") && !url.includes("page=2")) {
+        const page1 = Array.from({ length: 100 }, (_, idx) => ({
+          sha: `a${String(idx).padStart(39, "0")}`,
+          commit: {
+            message: idx === 0 ? "feat: latest AI commit\n\nCo-Authored-By: Claude <noreply@anthropic.com>" : `chore: commit ${idx}`,
+            author: { name: "Alice", email: "alice@example.com", date: "2026-12-20T00:00:00Z" },
+            committer: { name: "Alice", email: "alice@example.com", date: "2026-12-20T00:00:00Z" },
+          },
+        }));
+        return makeJsonRes(page1, {
+          "x-ratelimit-remaining": "18",
+          link: '<https://api.github.com/repos/acme/demo/commits?per_page=100&page=2>; rel="next"',
+        });
+      }
+      if (url.includes("page=2")) {
+        return makeJsonRes(
+          [
+            {
+              sha: `b${"0".repeat(39)}`,
+              commit: {
+                message: "feat: genesis",
+                author: { name: "Bob", email: "bob@example.com", date: "2026-01-02T00:00:00Z" },
+                committer: { name: "Bob", email: "bob@example.com", date: "2026-01-02T00:00:00Z" },
+              },
+            },
+          ],
+          { "x-ratelimit-remaining": "17" },
+        );
+      }
+      if (url.includes("/tags?")) {
+        return makeJsonRes(
+          [{ name: "v1.0.0", commit: { sha: `a${"0".repeat(39)}` } }],
+          { "x-ratelimit-remaining": "16" },
+        );
+      }
+      if (url.includes("/git/trees/HEAD")) {
+        return makeJsonRes(
+          {
+            tree: [
+              { path: "src/index.ts", type: "blob" },
+              { path: "src/core", type: "tree" },
+              { path: "src/core/engine.ts", type: "blob" },
+            ],
+          },
+          { "x-ratelimit-remaining": "15" },
+        );
+      }
+      return makeJsonRes({}, {}, 404);
+    };
+
+    const result = await loadGitHubRepoTimeline({
+      repoInput: "https://github.com/acme/demo",
+      since: "2026-01-01",
+      fetchImpl: mockFetch,
+    });
+
+    expect(result.repoFullName).toBe("acme/demo");
+    expect(result.commitsFetched).toBe(101);
+    expect(result.detailedCommits).toBe(0);
+    expect(result.treeSeeded).toBe(true);
+    expect(result.rateLimitRemaining).toBe(15);
+    expect(seenAuthHeaders.every((h) => h === null)).toBe(true);
+    // Chronological order: genesis first, latest AI commit last.
+    expect(result.payload.commits[0].subject).toBe("feat: genesis");
+    expect(result.payload.commits[100].subject).toBe("feat: latest AI commit");
+    expect(result.payload.attribution.aiCommits).toBe(1);
+    expect(result.payload.attribution.byTool).toEqual({ Claude: 1 });
+    expect(result.payload.milestones.map((m) => m.tag)).toEqual(["v1.0.0"]);
+    expect(result.payload.paths).toEqual(["src/core/engine.ts", "src/index.ts"]);
+    expect(requestedUrls.some((u) => u.includes("since=2026-01-01T00%3A00%3A00Z"))).toBe(true);
+  });
+
+  it("handles rate limits, 401 token rejection, and 404 missing/private repositories cleanly", async () => {
+    const resetSoon = String(Math.floor(Date.now() / 1000) + 180);
+    const makeErrFetch = (status: number, headers: Record<string, string>, message: string): typeof fetch =>
+      async () =>
+        new Response(JSON.stringify({ message }), {
+          status,
+          headers: { "Content-Type": "application/json", ...headers },
+        });
+
+    await expect(
+      loadGitHubRepoTimeline({
+        repoInput: "acme/demo",
+        fetchImpl: makeErrFetch(403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": resetSoon }, "API rate limit exceeded"),
+      }),
+    ).rejects.toThrow(/rate limit reached/i);
+
+    await expect(
+      loadGitHubRepoTimeline({
+        repoInput: "acme/demo",
+        fetchImpl: makeErrFetch(429, { "retry-after": "120" }, "Too many requests"),
+      }),
+    ).rejects.toThrow(/~2 min/);
+
+    await expect(
+      loadGitHubRepoTimeline({
+        repoInput: "acme/private-repo",
+        fetchImpl: makeErrFetch(404, {}, "Not Found"),
+      }),
+    ).rejects.toThrow(/not found or private/i);
+
+    let capturedAuth: string | null = null;
+    await expect(
+      loadGitHubRepoTimeline({
+        repoInput: "acme/demo",
+        token: "ghp_memoryOnlyTestToken",
+        fetchImpl: async (_input, init) => {
+          capturedAuth = new Headers(init?.headers).get("authorization");
+          return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
+        },
+      }),
+    ).rejects.toThrow(/HTTP 401/);
+    expect(capturedAuth).toBe("Bearer ghp_memoryOnlyTestToken");
   });
 });

@@ -11,7 +11,11 @@
 [![Live Demo](https://img.shields.io/badge/在线体验-GitHub%20Pages-38BDF8.svg)](https://joey-zhou.github.io/commit-cinema/)
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-GitHub%20Action-2088FF.svg)](https://github.com/marketplace/actions/commit-cinema-git-evolution-poster-video)
 
-[English](./README.md) | 简体中文 | [在线交互体验](https://joey-zhou.github.io/commit-cinema/) | [GitHub Action 市场](https://github.com/marketplace/actions/commit-cinema-git-evolution-poster-video)
+[English](./README.md) | 简体中文 | [5 秒在线生成年度海报](https://joey-zhou.github.io/commit-cinema/) | [GitHub Action 市场](https://github.com/marketplace/actions/commit-cinema-git-evolution-poster-video)
+
+> **零安装，5 秒在浏览器生成任意公开仓库的 2026 Year-in-Code 海报与 60fps 演进动画：**
+> 打开 [joey-zhou.github.io/commit-cinema](https://joey-zhou.github.io/commit-cinema/) 粘贴 `owner/repo`（或直接访问 `?repo=owner/repo&since=2026-01-01&aspect=16:9`）。
+> 私有仓库或完整 diff 历史请本地执行 `npx commit-cinema .`（100% 离线，零外网请求）。
 
 <br />
 
@@ -99,7 +103,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: joey-zhou/commit-cinema@v0.2.0
+      - uses: joey-zhou/commit-cinema@v0.3.0
         with:
           output: docs/assets/evolution-poster.png
           since: 2026-01-01
@@ -174,7 +178,8 @@ flowchart LR
 - [x] **M3**：零 FFmpeg WebCodecs MP4/WebM 与纯 JS GIF 导出引擎 + 无头 CLI 自动导出（`--export`）+ GitHub Pages 静态体验页
 - [x] **v0.1.0 GitHub 首发**：公开仓库、在线体验页与零配置 `npx github:joey-zhou/commit-cinema`
 - [x] **v0.2.0 GitHub Action、年度海报与个人过滤**：新增可复用 `action.yml`、16:9 / 9:16 年度总结 PNG 海报导出、`--author` / `--branch` 过滤与在线页面拖入 `--json` 本地回放
-- [ ] **社区生态拓展**：可选 npm 镜像同步与更多顶流开源仓案例库
+- [x] **v0.3.0 零安装在线模式与样例扩充**：静态 Pages 模式支持 `?repo=owner/repo` 直调公开仓库（本地 CLI 保持 0 外网请求）、一键下载 16:9 / 9:16 PNG 海报、复制分享链接与 GitHub Action YAML，并新增 2 份 AI 协作高活跃仓库样例
+- [ ] **社区生态拓展**：npm 正式发包与更多顶流开源仓案例库
 
 ---
 

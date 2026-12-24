@@ -11,7 +11,11 @@
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-38BDF8.svg)](https://joey-zhou.github.io/commit-cinema/)
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-GitHub%20Action-2088FF.svg)](https://github.com/marketplace/actions/commit-cinema-git-evolution-poster-video)
 
-English | [简体中文](./README_CN.md) | [Try Live Demo](https://joey-zhou.github.io/commit-cinema/) | [GitHub Action](https://github.com/marketplace/actions/commit-cinema-git-evolution-poster-video)
+English | [简体中文](./README_CN.md) | [Generate Any Repo in 5s](https://joey-zhou.github.io/commit-cinema/) | [GitHub Action](https://github.com/marketplace/actions/commit-cinema-git-evolution-poster-video)
+
+> **Generate any public GitHub repo's 2026 Year-in-Code poster in 5 seconds — zero install, right in your browser:**
+> Open [joey-zhou.github.io/commit-cinema](https://joey-zhou.github.io/commit-cinema/) and paste `owner/repo` (or jump straight in with `?repo=owner/repo&since=2026-01-01&aspect=16:9`).
+> Need **private repos** or unlimited full-diff history? Run `npx commit-cinema .` locally (100% offline, zero external requests).
 
 <br />
 
@@ -100,7 +104,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: joey-zhou/commit-cinema@v0.2.0
+      - uses: joey-zhou/commit-cinema@v0.3.0
         with:
           output: docs/assets/evolution-poster.png
           since: 2026-01-01
@@ -175,7 +179,8 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full rendering pipeli
 - [x] **M3**: Zero-FFmpeg WebCodecs MP4/WebM & pure-JS GIF exporter + headless CLI auto-export (`--export`) + static GitHub Pages showcase
 - [x] **v0.1.0 GitHub Launch**: Public release with live GitHub Pages demo and zero-config `npx github:joey-zhou/commit-cinema`
 - [x] **v0.2.0 GitHub Action, Poster & Personal Filters**: Reusable composite `action.yml`, 16:9 / 9:16 Year-in-Code PNG poster export, `--author` / `--branch` filters, and browser drag-and-drop `--json` replay
-- [ ] **Community Expansion**: Optional npm registry mirror & expanded showcase gallery
+- [x] **v0.3.0 Zero-Install Online Mode & Expanded Showcase**: Browser-side `?repo=owner/repo` GitHub loader (static Pages only; local CLI stays 100% offline), one-click 16:9 / 9:16 poster download, share links, Action YAML copy, and expanded AI-collaborated demos
+- [ ] **Community Expansion**: npm registry release & community showcase gallery
 
 ---
 

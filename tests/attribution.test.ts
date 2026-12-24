@@ -140,6 +140,14 @@ describe("Human vs AI Attribution Engine", () => {
         }),
         expectedTool: "Gemini",
       },
+      {
+        label: "OpenCode GitHub App bot author",
+        commit: makeCommit({
+          authorName: "opencode-agent[bot]",
+          authorEmail: "219766164+opencode-agent[bot]@users.noreply.github.com",
+        }),
+        expectedTool: "OpenCode",
+      },
     ];
 
     for (const c of autonomousCases) {

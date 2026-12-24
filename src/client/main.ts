@@ -1,4 +1,5 @@
 import "./style.css";
+import { exportSummaryPosterPng } from "../export/posterExporter.js";
 import {
   exportTimelineVideo,
   inferExportFormat,
@@ -15,6 +16,13 @@ import type {
   TimelineApiResponse,
   TimelinePayload,
 } from "../types.js";
+import {
+  buildGitHubActionYaml,
+  buildShareUrl,
+  extractDateInputValue,
+  loadGitHubRepoTimeline,
+  type GitHubLoadResult,
+} from "./githubLoader.js";
 
 interface DemoManifestEntry {
   id: string;
@@ -82,6 +90,41 @@ function triggerBrowserDownload(buffer: ArrayBuffer, mimeType: string, filename:
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below for restricted clipboard contexts.
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  textarea.remove();
+  return ok;
+}
+
+function flashButtonLabel(btn: HTMLButtonElement | null, temporaryLabel: string): void {
+  if (!btn) return;
+  const original = btn.dataset.originalLabel ?? btn.textContent ?? "";
+  btn.dataset.originalLabel = original;
+  btn.textContent = temporaryLabel;
+  setTimeout(() => {
+    btn.textContent = original;
+  }, 1600);
+}
+
 class CinemaApp {
   private readonly viewportFrame = document.getElementById("viewport-frame") as HTMLDivElement;
   private readonly glCanvas = document.getElementById("gl-canvas") as HTMLCanvasElement;
@@ -94,6 +137,19 @@ class CinemaApp {
   private readonly btnCancelExport = document.getElementById("btn-cancel-export") as HTMLButtonElement;
 
   private readonly demoSwitcher = document.getElementById("demo-switcher") as HTMLDivElement;
+  private readonly onlineBar = document.getElementById("online-bar") as HTMLDivElement | null;
+  private readonly ghForm = document.getElementById("gh-form") as HTMLFormElement | null;
+  private readonly ghRepoInput = document.getElementById("gh-repo-input") as HTMLInputElement | null;
+  private readonly ghSinceInput = document.getElementById("gh-since-input") as HTMLInputElement | null;
+  private readonly ghTokenInput = document.getElementById("gh-token-input") as HTMLInputElement | null;
+  private readonly btnGhLoad = document.getElementById("btn-gh-load") as HTMLButtonElement | null;
+  private readonly btnPoster16x9 = document.getElementById("btn-poster-16x9") as HTMLButtonElement | null;
+  private readonly btnPoster9x16 = document.getElementById("btn-poster-9x16") as HTMLButtonElement | null;
+  private readonly btnCopyLink = document.getElementById("btn-copy-link") as HTMLButtonElement | null;
+  private readonly btnCopyYaml = document.getElementById("btn-copy-yaml") as HTMLButtonElement | null;
+  private readonly onlineToast = document.getElementById("online-toast") as HTMLDivElement | null;
+  private readonly onlineToastText = document.getElementById("online-toast-text") as HTMLSpanElement | null;
+  private readonly onlineToastClose = document.getElementById("online-toast-close") as HTMLButtonElement | null;
   private readonly btnLoadJson = document.getElementById("btn-load-json") as HTMLButtonElement | null;
   private readonly jsonFileInput = document.getElementById("json-file-input") as HTMLInputElement | null;
   private readonly linkGithub = document.getElementById("link-github") as HTMLAnchorElement | null;
@@ -114,7 +170,11 @@ class CinemaApp {
 
   private demoManifest: DemoManifest | null = null;
   private activeDemoId: string | null = null;
+  private activeGitHubRepo: string | null = null;
+  private activeSince = "";
   private isStaticMode = false;
+  private isLoadingRepo = false;
+  private toastTimer: number | null = null;
 
   private exportFormat: ExportFormat = "mp4";
   private isExporting = false;
@@ -137,7 +197,7 @@ class CinemaApp {
     const autoExport = params.get("autoExport") === "1";
 
     try {
-      const loaded = await this.loadInitialTimeline(params.get("demo"));
+      const loaded = await this.loadInitialTimeline(params);
       this.timeline = loaded.timeline;
       this.config = loaded.config;
 
@@ -188,7 +248,14 @@ class CinemaApp {
     }
   }
 
-  private async loadInitialTimeline(requestedDemoId: string | null): Promise<TimelineApiResponse> {
+  private async loadInitialTimeline(params: URLSearchParams): Promise<TimelineApiResponse> {
+    const requestedDemoId = params.get("demo");
+    const requestedRepo = params.get("repo");
+    const requestedSince = params.get("since");
+    const requestedAspect = params.get("aspect");
+    const validAspect: AspectRatio = requestedAspect === "9:16" ? "9:16" : "16:9";
+
+    // Always probe loopback /api/timeline first so local CLI stays strictly offline with zero external requests.
     if (!requestedDemoId) {
       try {
         const res = await fetch("/api/timeline", { cache: "no-store" });
@@ -201,19 +268,59 @@ class CinemaApp {
       }
     }
 
-    // Static showcase mode (GitHub Pages): load pre-parsed open-source timelines from ./demos/.
+    // Static showcase mode (GitHub Pages): enable online GitHub loader & bundled demos.
     this.isStaticMode = true;
-    const manifestRes = await fetch("./demos/manifest.json", { cache: "no-store" });
-    if (!manifestRes.ok) {
+    const normalizedDate = extractDateInputValue(requestedSince);
+    this.activeSince = normalizedDate;
+    if (this.ghSinceInput && normalizedDate) {
+      this.ghSinceInput.value = normalizedDate;
+    }
+
+    try {
+      const manifestRes = await fetch("./demos/manifest.json", { cache: "no-store" });
+      if (manifestRes.ok) {
+        this.demoManifest = (await manifestRes.json()) as DemoManifest;
+      }
+    } catch {
+      this.demoManifest = null;
+    }
+
+    if (requestedRepo) {
+      if (this.ghRepoInput) this.ghRepoInput.value = requestedRepo;
+      this.showStatus(`Fetching ${requestedRepo} from GitHub…`);
+      try {
+        const ghResult = await loadGitHubRepoTimeline({
+          repoInput: requestedRepo,
+          since: normalizedDate || undefined,
+          onProgress: (msg) => this.showStatus(msg),
+        });
+        this.activeGitHubRepo = ghResult.repoFullName;
+        this.activeDemoId = null;
+        if (this.ghRepoInput) this.ghRepoInput.value = ghResult.repoFullName;
+        this.showOnlineToast(this.formatGitHubSummary(ghResult), false);
+        return {
+          config: {
+            aspect: validAspect,
+            theme: "obsidian",
+            noWatermark: false,
+            serverExportEnabled: false,
+          },
+          timeline: ghResult.payload,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.showOnlineToast(msg, true);
+      }
+    }
+
+    if (!this.demoManifest) {
       throw new Error("Could not connect to local CLI server or load ./demos/manifest.json.");
     }
-    const manifest = (await manifestRes.json()) as DemoManifest;
-    this.demoManifest = manifest;
 
     const chosen =
-      manifest.demos.find((d) => d.id === requestedDemoId) ??
-      manifest.demos.find((d) => d.id === manifest.defaultId) ??
-      manifest.demos[0];
+      this.demoManifest.demos.find((d) => d.id === requestedDemoId) ??
+      this.demoManifest.demos.find((d) => d.id === this.demoManifest!.defaultId) ??
+      this.demoManifest.demos[0];
 
     if (!chosen) {
       throw new Error("No demo timelines found in manifest.json.");
@@ -228,13 +335,132 @@ class CinemaApp {
 
     return {
       config: {
-        aspect: "16:9",
+        aspect: validAspect,
         theme: "obsidian",
         noWatermark: false,
         serverExportEnabled: false,
       },
       timeline,
     };
+  }
+
+  private formatGitHubSummary(res: GitHubLoadResult): string {
+    const sec = (res.elapsedMs / 1000).toFixed(1);
+    const diffNote = res.treeSeeded
+      ? `${res.detailedCommits} sampled diffs + repo tree`
+      : `${res.detailedCommits} commit diffs`;
+    const limitNote =
+      res.rateLimitRemaining !== null ? ` · API left: ${res.rateLimitRemaining}` : "";
+    return `Loaded ${res.repoFullName} (${res.commitsFetched} commits, ${diffNote}) in ${sec}s${limitNote}`;
+  }
+
+  private showOnlineToast(message: string, isError: boolean): void {
+    if (!this.onlineToast || !this.onlineToastText) return;
+    if (this.toastTimer !== null) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.onlineToastText.textContent = message;
+    this.onlineToast.classList.toggle("error", isError);
+    this.onlineToast.classList.remove("hidden");
+    if (!isError) {
+      this.toastTimer = window.setTimeout(() => {
+        this.onlineToast?.classList.add("hidden");
+        this.toastTimer = null;
+      }, 6500);
+    }
+  }
+
+  private syncStaticShareUrl(): void {
+    if (!this.isStaticMode) return;
+    const share = buildShareUrl(window.location.href, {
+      repo: this.activeGitHubRepo ?? undefined,
+      demo: this.activeGitHubRepo ? undefined : (this.activeDemoId ?? undefined),
+      since: this.activeSince || undefined,
+      aspect: this.config.aspect,
+    });
+    window.history.replaceState(null, "", share);
+  }
+
+  private async loadGitHubRepoFromForm(): Promise<void> {
+    if (!this.isStaticMode || this.isExporting || this.isLoadingRepo) return;
+    const repoInput = this.ghRepoInput?.value.trim() ?? "";
+    if (!repoInput) {
+      this.showOnlineToast('Enter a public GitHub repo (e.g. "78/xiaozhi-esp32").', true);
+      this.ghRepoInput?.focus();
+      return;
+    }
+    const sinceInput = this.ghSinceInput?.value.trim() ?? "";
+    // Keep PAT strictly in memory for this request only — never persist or write to URL.
+    const memoryToken = this.ghTokenInput?.value.trim() ?? "";
+
+    this.isLoadingRepo = true;
+    if (this.btnGhLoad) this.btnGhLoad.disabled = true;
+    const wasPlaying = this.playing;
+    this.setPlaying(false);
+    this.showStatus(`Connecting to GitHub for ${repoInput}…`);
+
+    try {
+      const ghResult = await loadGitHubRepoTimeline({
+        repoInput,
+        since: sinceInput || undefined,
+        token: memoryToken || undefined,
+        onProgress: (msg) => this.showStatus(msg),
+      });
+
+      this.timeline = ghResult.payload;
+      this.activeGitHubRepo = ghResult.repoFullName;
+      this.activeDemoId = null;
+      this.activeSince = extractDateInputValue(sinceInput);
+      if (this.ghRepoInput) this.ghRepoInput.value = ghResult.repoFullName;
+
+      document.title = `commit-cinema — ${this.timeline.meta.repoName}`;
+      this.sim = new CinemaSimulation(this.timeline, this.config.aspect);
+      this.populateMilestoneTicks();
+      this.renderDemoSwitcher();
+      this.syncStaticShareUrl();
+      this.sim.stepFrame();
+      this.renderCurrentFrame();
+      this.hideStatus();
+      this.showOnlineToast(this.formatGitHubSummary(ghResult), false);
+      this.setPlaying(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.hideStatus();
+      this.showOnlineToast(msg, true);
+      if (wasPlaying) this.setPlaying(true);
+    } finally {
+      this.isLoadingRepo = false;
+      if (this.btnGhLoad) this.btnGhLoad.disabled = false;
+    }
+  }
+
+  private async downloadPoster(aspect: AspectRatio): Promise<void> {
+    if (this.isExporting) return;
+    this.isExporting = true;
+    const wasPlaying = this.playing;
+    this.setPlaying(false);
+    this.showStatus(`Rendering ${aspect} Year-in-Code poster…`);
+    try {
+      const poster = await exportSummaryPosterPng({
+        timeline: this.timeline,
+        aspect,
+        theme: this.config.theme,
+        noWatermark: this.config.noWatermark,
+      });
+      const safeRepo = this.timeline.meta.repoName.replace(/[^a-zA-Z0-9._-]+/g, "-") || "commit-cinema";
+      const filename = `${safeRepo}-${aspect.replace(":", "x")}-year-in-code.png`;
+      triggerBrowserDownload(poster.buffer, "image/png", filename);
+      this.hideStatus();
+      this.showOnlineToast(`Downloaded ${filename}`, false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.hideStatus();
+      this.showOnlineToast(`Poster export failed: ${msg}`, true);
+    } finally {
+      this.isExporting = false;
+      if (wasPlaying) this.setPlaying(true);
+    }
   }
 
   private renderDemoSwitcher(): void {
@@ -266,11 +492,13 @@ class CinemaApp {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       this.timeline = (await res.json()) as TimelinePayload;
       this.activeDemoId = demo.id;
+      this.activeGitHubRepo = null;
       document.title = `commit-cinema — ${this.timeline.meta.repoName}`;
 
       this.sim = new CinemaSimulation(this.timeline, this.config.aspect);
       this.populateMilestoneTicks();
       this.renderDemoSwitcher();
+      this.syncStaticShareUrl();
       this.sim.stepFrame();
       this.renderCurrentFrame();
       this.hideStatus();
@@ -282,8 +510,10 @@ class CinemaApp {
   }
 
   private applyStaticUiVisibility(): void {
-    // Only show GitHub CTA and local JSON loader in static Pages showcase mode (keep local CLI preview minimal).
+    // Only show GitHub online loader, quick share/YAML actions, and local JSON loader in static Pages mode.
     if (this.isStaticMode) {
+      document.body.classList.add("static-mode");
+      this.onlineBar?.classList.remove("hidden");
       this.btnLoadJson?.classList.remove("hidden");
       this.linkGithub?.classList.remove("hidden");
     }
@@ -302,6 +532,7 @@ class CinemaApp {
 
       this.timeline = nextTimeline;
       this.activeDemoId = null;
+      this.activeGitHubRepo = null;
       document.title = `commit-cinema — ${this.timeline.meta.repoName}`;
       this.sim = new CinemaSimulation(this.timeline, this.config.aspect);
       this.populateMilestoneTicks();
@@ -439,6 +670,7 @@ class CinemaApp {
         const val = btn.dataset.aspectBtn;
         if (val === "16:9" || val === "9:16") {
           this.applyAspect(val);
+          this.syncStaticShareUrl();
         }
       });
     });
@@ -483,6 +715,50 @@ class CinemaApp {
 
     this.btnCancelExport.addEventListener("click", () => {
       this.exportAbort?.abort();
+    });
+
+    this.ghForm?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void this.loadGitHubRepoFromForm();
+    });
+
+    this.onlineToastClose?.addEventListener("click", () => {
+      this.onlineToast?.classList.add("hidden");
+      if (this.toastTimer !== null) {
+        clearTimeout(this.toastTimer);
+        this.toastTimer = null;
+      }
+    });
+
+    this.btnPoster16x9?.addEventListener("click", () => {
+      void this.downloadPoster("16:9");
+    });
+
+    this.btnPoster9x16?.addEventListener("click", () => {
+      void this.downloadPoster("9:16");
+    });
+
+    this.btnCopyLink?.addEventListener("click", () => {
+      const share = buildShareUrl(window.location.href, {
+        repo: this.activeGitHubRepo ?? undefined,
+        demo: this.activeGitHubRepo ? undefined : (this.activeDemoId ?? undefined),
+        since: this.ghSinceInput?.value.trim() || this.activeSince || undefined,
+        aspect: this.config.aspect,
+      });
+      void copyTextToClipboard(share).then((ok) => {
+        flashButtonLabel(this.btnCopyLink, ok ? "Copied!" : "Failed");
+      });
+    });
+
+    this.btnCopyYaml?.addEventListener("click", () => {
+      const yaml = buildGitHubActionYaml({
+        since: this.ghSinceInput?.value.trim() || this.activeSince || undefined,
+        aspect: this.config.aspect,
+        theme: this.config.theme,
+      });
+      void copyTextToClipboard(yaml).then((ok) => {
+        flashButtonLabel(this.btnCopyYaml, ok ? "Copied!" : "Failed");
+      });
     });
 
     this.btnLoadJson?.addEventListener("click", () => {

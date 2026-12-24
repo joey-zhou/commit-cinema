@@ -45,7 +45,7 @@ export function parseArgs(argv: string[]): CinemaCliOptions | null {
     return null;
   }
   if (argv.includes("-v") || argv.includes("--version")) {
-    console.log("commit-cinema v0.2.0");
+    console.log("commit-cinema v0.3.0");
     return null;
   }
 
@@ -122,7 +122,7 @@ export function parseArgs(argv: string[]): CinemaCliOptions | null {
 }
 
 function printHelp(): void {
-  console.log(`commit-cinema v0.2.0 — Zero-FFmpeg 60fps dark-cinema Git visualizer
+  console.log(`commit-cinema v0.3.0 — Zero-FFmpeg 60fps dark-cinema Git visualizer
 
 Usage:
   commit-cinema [repo-path] [options]

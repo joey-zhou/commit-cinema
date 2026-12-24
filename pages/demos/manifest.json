@@ -9,6 +9,20 @@
       "aiCommits": 56
     },
     {
+      "id": "mcp-ts-sdk",
+      "label": "mcp-ts-sdk",
+      "file": "mcp-ts-sdk.json",
+      "commits": 500,
+      "aiCommits": 94
+    },
+    {
+      "id": "aider",
+      "label": "aider",
+      "file": "aider.json",
+      "commits": 1200,
+      "aiCommits": 67
+    },
+    {
       "id": "xiaozhi-esp32-server-java",
       "label": "xiaozhi-server-java",
       "file": "xiaozhi-esp32-server-java.json",

@@ -1,12 +1,14 @@
 import { spawn } from "node:child_process";
 import { basename, resolve } from "node:path";
+import { parseTrailers } from "./attribution.js";
 import type {
-  CommitTrailer,
   FileChangeStatus,
   GitTag,
   RawCommit,
   RawFileChange,
 } from "../types.js";
+
+export { parseTrailers };
 
 const RECORD_START = 0x1e;
 const LF = 0x0a;
@@ -15,29 +17,6 @@ const BODY_HEAD_BYTES = 4 * 1024;
 const BODY_TAIL_BYTES = 8 * 1024;
 const AUTO_LINE_STATS_COMMIT_THRESHOLD = 1000;
 
-const KNOWN_TRAILER_KEYS = new Set([
-  "co-authored-by",
-  "authored-by",
-  "signed-off-by",
-  "generated-by",
-  "made-with",
-  "made-by",
-  "created-with",
-  "created-by",
-  "assisted-by",
-  "ai-assisted-by",
-  "committed-by",
-  "reviewed-by",
-  "acked-by",
-  "helped-by",
-  "ai-tool",
-  "ai-model",
-  "agent",
-  "model",
-  "tool",
-]);
-
-const TRAILER_LINE_RE = /^[ \t]*(?:[-*>][ \t]+)?([A-Za-z][A-Za-z0-9-]{1,63}):[ \t]+(.+?)[ \t]*$/;
 const RAW_HEADER_RE = /^:[0-7]{6} [0-7]{6} [0-9a-f]+ [0-9a-f]+ ([A-Z])(\d*)$/;
 
 export type LineStatsMode = "auto" | "always" | "never";
@@ -62,52 +41,6 @@ export interface ParsedGitRepository {
   commits: RawCommit[];
   tags: GitTag[];
   usedLineStats: boolean;
-}
-
-/**
- * Extract Git trailers from commit body.
- * Recognizes standard trailing trailer blocks and also picks up known attribution
- * trailers (such as Co-Authored-By) embedded inside squash-merge bodies.
- */
-export function parseTrailers(body: string): CommitTrailer[] {
-  if (!body) return [];
-
-  const lines = body.replace(/\r\n?/g, "\n").split("\n");
-  const trailers: CommitTrailer[] = [];
-  const seen = new Set<string>();
-
-  const addTrailer = (key: string, value: string): void => {
-    const dedupeKey = `${key.toLowerCase()}\0${value}`;
-    if (seen.has(dedupeKey)) return;
-    seen.add(dedupeKey);
-    trailers.push({ key, value });
-  };
-
-  // Identify the final non-empty paragraph for standard Git trailer semantics.
-  let lastNonEmpty = lines.length - 1;
-  while (lastNonEmpty >= 0 && lines[lastNonEmpty].trim() === "") {
-    lastNonEmpty--;
-  }
-  let lastParagraphStart = lastNonEmpty;
-  while (lastParagraphStart > 0 && lines[lastParagraphStart - 1].trim() !== "") {
-    lastParagraphStart--;
-  }
-
-  for (let i = 0; i <= lastNonEmpty; i++) {
-    const match = TRAILER_LINE_RE.exec(lines[i]);
-    if (!match) continue;
-    const key = match[1];
-    const value = match[2];
-    // Exclude URL schemes accidentally looking like Key: Value.
-    if (value.startsWith("//")) continue;
-
-    const lowerKey = key.toLowerCase();
-    if (KNOWN_TRAILER_KEYS.has(lowerKey) || i >= lastParagraphStart) {
-      addTrailer(key, value);
-    }
-  }
-
-  return trailers;
 }
 
 type ParserState =

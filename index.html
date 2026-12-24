@@ -7,6 +7,56 @@
   </head>
   <body>
     <div id="app">
+      <div id="online-bar" class="static-only hidden" role="region" aria-label="GitHub repository loader">
+        <form id="gh-form" class="gh-form" autocomplete="off">
+          <input
+            id="gh-repo-input"
+            class="online-input online-input-repo"
+            type="text"
+            placeholder="owner/repo or GitHub URL"
+            aria-label="GitHub repository"
+            spellcheck="false"
+          />
+          <input
+            id="gh-since-input"
+            class="online-input online-input-since"
+            type="date"
+            aria-label="Since date"
+            title="Optional start date (e.g. 2026-01-01)"
+          />
+          <input
+            id="gh-token-input"
+            class="online-input online-input-token"
+            type="password"
+            placeholder="PAT (optional, RAM only)"
+            aria-label="Optional GitHub token kept in memory only"
+            autocomplete="new-password"
+            spellcheck="false"
+            title="Optional read-only PAT kept strictly in memory (never saved or shared)"
+          />
+          <button id="btn-gh-load" class="primary-btn online-btn" type="submit">Generate</button>
+        </form>
+        <div class="online-actions">
+          <button id="btn-poster-16x9" class="seg-btn online-action-btn" type="button" title="Download 16:9 Year-in-Code PNG poster">
+            Poster 16:9
+          </button>
+          <button id="btn-poster-9x16" class="seg-btn online-action-btn" type="button" title="Download 9:16 Year-in-Code PNG poster">
+            Poster 9:16
+          </button>
+          <button id="btn-copy-link" class="seg-btn online-action-btn" type="button" title="Copy shareable link (never includes PAT)">
+            Copy Link
+          </button>
+          <button id="btn-copy-yaml" class="seg-btn online-action-btn" type="button" title="Copy GitHub Action README YAML">
+            Copy Action YAML
+          </button>
+        </div>
+      </div>
+
+      <div id="online-toast" class="static-only hidden" role="status" aria-live="polite">
+        <span id="online-toast-text"></span>
+        <button id="online-toast-close" class="toast-close" type="button" aria-label="Dismiss">×</button>
+      </div>
+
       <div id="stage-shell">
         <div id="viewport-frame" data-aspect="16:9">
           <canvas id="gl-canvas"></canvas>
