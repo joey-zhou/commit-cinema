@@ -2,14 +2,20 @@ import { CINEMA_THEMES, type CinemaPalette } from "../renderer/themes.js";
 import { extractModuleKey, resolveDominantModulePrefix } from "../timeline/compressor.js";
 import type { AspectRatio, CinemaTheme, StoryEventKind, TimelinePayload } from "../types.js";
 
-const FONT_MONO = 'ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace';
-const FONT_SANS = '"Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
+export const FONT_MONO = 'ui-monospace, "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, monospace';
+export const FONT_SANS = '"Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
+
+export type PosterVariant = "poster" | "social-card";
 
 export interface PosterExportOptions {
   timeline: TimelinePayload;
   aspect: AspectRatio;
   theme: CinemaTheme;
   noWatermark: boolean;
+  /** "social-card" renders an exact 1270x760 Product Hunt / OG card; "poster" renders 16:9 (1600x900) or 9:16 (1080x1920). */
+  variant?: PosterVariant;
+  /** Optional eyebrow heading override (e.g. "LAST 30 DAYS", "LAST 90 DAYS"). */
+  windowLabel?: string;
 }
 
 interface ModuleSummary {
@@ -19,7 +25,7 @@ interface ModuleSummary {
   totalTouches: number;
 }
 
-function formatUtcDate(unixSeconds: number): string {
+export function formatUtcDate(unixSeconds: number): string {
   if (!unixSeconds || unixSeconds <= 0) return "---- -- --";
   const d = new Date(unixSeconds * 1000);
   const y = d.getUTCFullYear();
@@ -28,11 +34,11 @@ function formatUtcDate(unixSeconds: number): string {
   return `${y}-${m}-${day}`;
 }
 
-function formatNumber(n: number): string {
+export function formatNumber(n: number): string {
   return n.toLocaleString("en-US");
 }
 
-function drawRoundedRect(
+export function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -50,7 +56,7 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-function truncateText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+export function truncateText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
   if (maxWidth <= 8) return "";
   if (ctx.measureText(text).width <= maxWidth) return text;
   let lo = 0;
@@ -138,7 +144,7 @@ function resolveReportHeading(startTs: number, endTs: number): string {
   return y0 === y1 ? `${y1} YEAR IN CODE` : `${y0}–${y1} CODEBASE EVOLUTION`;
 }
 
-function drawBackground(
+export function drawBackground(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
@@ -173,7 +179,7 @@ function drawBackground(
   ctx.fillRect(0, 0, w, h);
 }
 
-function drawPanel(
+export function drawPanel(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -320,19 +326,224 @@ function drawWaveformPanel(
   }
 }
 
+function renderSocialCard1270(
+  ctx: CanvasRenderingContext2D,
+  timeline: TimelinePayload,
+  palette: CinemaPalette,
+  noWatermark: boolean,
+  windowLabel?: string,
+): void {
+  const width = 1270;
+  const height = 760;
+  drawBackground(ctx, width, height, palette);
+
+  const padX = 50;
+  const padY = 40;
+  const innerW = width - padX * 2;
+  const attr = timeline.attribution;
+  const topModules = computeTopModules(timeline, 4);
+
+  // Header row with eyebrow badge, bold repo name, and compact Human/AI ratio hero card.
+  const heading = windowLabel || resolveReportHeading(timeline.meta.startTs, timeline.meta.endTs);
+  ctx.textAlign = "left";
+  ctx.font = `700 12px ${FONT_MONO}`;
+  const badgeW = Math.ceil(ctx.measureText(heading).width) + 20;
+  drawRoundedRect(ctx, padX, padY, badgeW, 24, 12);
+  ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.42)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = palette.humanHex;
+  ctx.fillText(heading, padX + 10, padY + 16);
+
+  ctx.font = `700 44px ${FONT_SANS}`;
+  ctx.fillStyle = palette.hudText;
+  ctx.fillText(truncateText(ctx, timeline.meta.repoName, innerW - 284), padX, padY + 72);
+
+  const dateSpan = `${formatUtcDate(timeline.meta.startTs)}  →  ${formatUtcDate(timeline.meta.endTs)}`;
+  ctx.font = `500 15px ${FONT_MONO}`;
+  ctx.fillStyle = palette.hudMuted;
+  ctx.fillText(dateSpan, padX, padY + 100);
+
+  // Right hero ratio pill
+  const heroW = 256;
+  const heroH = 98;
+  const heroX = width - padX - heroW;
+  const heroY = padY + 4;
+  drawPanel(ctx, heroX, heroY, heroW, heroH, 14, palette);
+  const humanPct = (1 - attr.aiRatio) * 100;
+  const aiPct = attr.aiRatio * 100;
+
+  ctx.textAlign = "center";
+  ctx.font = `600 11px ${FONT_MONO}`;
+  ctx.fillStyle = palette.hudMuted;
+  ctx.fillText("HUMAN", heroX + heroW * 0.25, heroY + 28);
+  ctx.fillText("AI ASSIST", heroX + heroW * 0.75, heroY + 28);
+
+  ctx.font = `700 30px ${FONT_MONO}`;
+  ctx.fillStyle = palette.humanHex;
+  ctx.fillText(`${humanPct.toFixed(1)}%`, heroX + heroW * 0.25, heroY + 68);
+  ctx.fillStyle = attr.aiCommits > 0 ? palette.aiAssistedHex : palette.hudMuted;
+  ctx.fillText(`${aiPct.toFixed(1)}%`, heroX + heroW * 0.75, heroY + 68);
+
+  ctx.beginPath();
+  ctx.moveTo(heroX + heroW * 0.5, heroY + 18);
+  ctx.lineTo(heroX + heroW * 0.5, heroY + heroH - 18);
+  ctx.strokeStyle = palette.hudBorder;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // KPI strip
+  const kpiTop = padY + 122;
+  const kpiGap = 14;
+  const kpiCardW = (innerW - kpiGap * 3) / 4;
+  const kpiCardH = 90;
+  const kpis = [
+    { label: "COMMITS", value: formatNumber(attr.totalCommits), color: palette.hudText },
+    { label: "ACTIVE FILES", value: formatNumber(timeline.meta.peakActiveNodes), color: palette.humanHex },
+    { label: "RELEASE TAGS", value: formatNumber(timeline.milestones.length), color: "#2DD4BF" },
+    {
+      label: "AI COMMITS",
+      value: formatNumber(attr.aiCommits),
+      color: attr.aiCommits > 0 ? palette.aiAssistedHex : palette.hudMuted,
+    },
+  ];
+  kpis.forEach((kpi, idx) => {
+    const kx = padX + idx * (kpiCardW + kpiGap);
+    drawPanel(ctx, kx, kpiTop, kpiCardW, kpiCardH, 12, palette);
+    ctx.textAlign = "left";
+    ctx.font = `600 11.5px ${FONT_MONO}`;
+    ctx.fillStyle = palette.hudMuted;
+    ctx.fillText(kpi.label, kx + 18, kpiTop + 28);
+    ctx.font = `700 34px ${FONT_MONO}`;
+    ctx.fillStyle = kpi.color;
+    ctx.fillText(kpi.value, kx + 18, kpiTop + 70);
+  });
+
+  // Human vs AI dual-color bar
+  const barTop = kpiTop + kpiCardH + 16;
+  const barH = 96;
+  drawPanel(ctx, padX, barTop, innerW, barH, 12, palette);
+  const bp = 20;
+  const bw = innerW - bp * 2;
+
+  ctx.textAlign = "left";
+  ctx.font = `700 14px ${FONT_MONO}`;
+  ctx.fillStyle = palette.humanHex;
+  ctx.fillText(`HUMAN ${humanPct.toFixed(1)}% (${formatNumber(attr.humanCommits)})`, padX + bp, barTop + 31);
+  ctx.textAlign = "right";
+  ctx.fillStyle = attr.aiCommits > 0 ? palette.aiAssistedHex : palette.hudMuted;
+  ctx.fillText(`AI ${aiPct.toFixed(1)}% (${formatNumber(attr.aiCommits)})`, padX + innerW - bp, barTop + 31);
+
+  const trackY = barTop + 44;
+  const trackH = 14;
+  drawRoundedRect(ctx, padX + bp, trackY, bw, trackH, 7);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+  ctx.fill();
+
+  ctx.save();
+  drawRoundedRect(ctx, padX + bp, trackY, bw, trackH, 7);
+  ctx.clip();
+  const hw = bw * (1 - attr.aiRatio);
+  ctx.fillStyle = palette.humanHex;
+  ctx.fillRect(padX + bp, trackY, hw, trackH);
+  if (bw - hw > 0.5) {
+    const ag = ctx.createLinearGradient(padX + bp + hw, trackY, padX + bp + bw, trackY);
+    ag.addColorStop(0, palette.aiAssistedHex);
+    ag.addColorStop(1, palette.aiAutoHex);
+    ctx.fillStyle = ag;
+    ctx.fillRect(padX + bp + hw, trackY, bw - hw, trackH);
+  }
+  ctx.restore();
+
+  const toolEntries = Object.entries(attr.byTool).sort((a, b) => b[1] - a[1]);
+  ctx.textAlign = "left";
+  ctx.font = `500 12.5px ${FONT_MONO}`;
+  ctx.fillStyle = palette.hudMuted;
+  const toolLine =
+    toolEntries.length > 0
+      ? `AI TOOLS:  ${toolEntries.map(([t, n]) => `${t} (${n})`).join("  ·  ")}`
+      : "100% HUMAN AUTHORED IN THIS WINDOW";
+  ctx.fillText(truncateText(ctx, toolLine, bw), padX + bp, barTop + barH - 16);
+
+  // Lower 2-column row: Top 4 modules + Waveform
+  const lowerTop = barTop + barH + 16;
+  const lowerH = height - lowerTop - 44;
+  const colGap = 16;
+  const modW = Math.round(innerW * 0.41);
+  const waveW = innerW - modW - colGap;
+
+  drawPanel(ctx, padX, lowerTop, modW, lowerH, 12, palette);
+  ctx.textAlign = "left";
+  ctx.font = `600 12px ${FONT_MONO}`;
+  ctx.fillStyle = palette.hudMuted;
+  ctx.fillText("CORE ARCHITECTURE MODULES", padX + 20, lowerTop + 26);
+
+  const maxFiles = Math.max(1, topModules[0]?.activeFiles ?? 1);
+  const mRowStart = lowerTop + 48;
+  const mRowH = Math.min(54, Math.floor((lowerH - 64) / Math.max(1, topModules.length)));
+  const mBarW = modW - 40;
+  topModules.forEach((mod, i) => {
+    const ry = mRowStart + i * mRowH;
+    ctx.textAlign = "left";
+    ctx.font = `600 14px ${FONT_MONO}`;
+    ctx.fillStyle = palette.hudText;
+    ctx.fillText(truncateText(ctx, mod.key, mBarW * 0.7), padX + 20, ry + 15);
+    ctx.textAlign = "right";
+    ctx.font = `500 13px ${FONT_MONO}`;
+    ctx.fillStyle = palette.hudMuted;
+    ctx.fillText(`${formatNumber(mod.activeFiles)} files`, padX + modW - 20, ry + 15);
+
+    const by = ry + 23;
+    drawRoundedRect(ctx, padX + 20, by, mBarW, 7, 3.5);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+    ctx.fill();
+
+    const fillW = Math.max(8, (mod.activeFiles / maxFiles) * mBarW);
+    const aiFrac = mod.totalTouches > 0 ? Math.min(1, mod.aiTouches / mod.totalTouches) : 0;
+    ctx.save();
+    drawRoundedRect(ctx, padX + 20, by, fillW, 7, 3.5);
+    ctx.clip();
+    ctx.fillStyle = palette.humanHex;
+    ctx.fillRect(padX + 20, by, fillW * (1 - aiFrac), 7);
+    if (aiFrac > 0.01) {
+      ctx.fillStyle = palette.aiAssistedHex;
+      ctx.fillRect(padX + 20 + fillW * (1 - aiFrac), by, fillW * aiFrac, 7);
+    }
+    ctx.restore();
+  });
+
+  drawWaveformPanel(ctx, padX + modW + colGap, lowerTop, waveW, lowerH, 0.92, timeline, palette);
+
+  if (!noWatermark) {
+    ctx.textAlign = "right";
+    ctx.font = `600 12.5px ${FONT_MONO}`;
+    ctx.fillStyle = palette.hudMuted;
+    ctx.globalAlpha = 0.72;
+    ctx.fillText(
+      "commit-cinema · Zero-FFmpeg · 100% Local · github.com/joey-zhou/commit-cinema",
+      width - padX,
+      height - 16,
+    );
+    ctx.globalAlpha = 1;
+  }
+}
+
 /**
- * Render a crisp dark-cinema shareable codebase recap PNG poster (16:9 or 9:16) with zero external dependencies.
+ * Render a crisp dark-cinema shareable codebase recap PNG poster (16:9, 9:16, or 1270×760 PH/OG card).
  */
 export async function exportSummaryPosterPng(options: PosterExportOptions): Promise<{
   buffer: ArrayBuffer;
   width: number;
   height: number;
 }> {
-  const { timeline, aspect, theme, noWatermark } = options;
+  const { timeline, aspect, theme, noWatermark, variant = "poster", windowLabel } = options;
   const palette = CINEMA_THEMES[theme];
-  const isPortrait = aspect === "9:16";
-  const width = isPortrait ? 1080 : 1600;
-  const height = isPortrait ? 1920 : 900;
+  const isSocialCard = variant === "social-card";
+  const isPortrait = !isSocialCard && aspect === "9:16";
+  const width = isSocialCard ? 1270 : isPortrait ? 1080 : 1600;
+  const height = isSocialCard ? 760 : isPortrait ? 1920 : 900;
   const s = isPortrait ? 1.05 : 1.0;
 
   const canvas = document.createElement("canvas");
@@ -340,6 +551,19 @@ export async function exportSummaryPosterPng(options: PosterExportOptions): Prom
   canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("2D Canvas unavailable for poster export.");
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  if (isSocialCard) {
+    renderSocialCard1270(ctx, timeline, palette, noWatermark, windowLabel);
+    const blob = await new Promise<Blob>((resolveBlob, rejectBlob) => {
+      canvas.toBlob((b) => {
+        if (b) resolveBlob(b);
+        else rejectBlob(new Error("Failed to encode PNG social card blob."));
+      }, "image/png");
+    });
+    return { buffer: await blob.arrayBuffer(), width, height };
+  }
 
   drawBackground(ctx, width, height, palette);
 
@@ -353,7 +577,7 @@ export async function exportSummaryPosterPng(options: PosterExportOptions): Prom
   ctx.textAlign = "left";
   ctx.font = `700 ${Math.round(14 * s)}px ${FONT_MONO}`;
   ctx.fillStyle = palette.humanHex;
-  ctx.fillText(resolveReportHeading(timeline.meta.startTs, timeline.meta.endTs), padX, padY + Math.round(14 * s));
+  ctx.fillText(windowLabel || resolveReportHeading(timeline.meta.startTs, timeline.meta.endTs), padX, padY + Math.round(14 * s));
 
   ctx.font = `700 ${Math.round((isPortrait ? 56 : 52) * s)}px ${FONT_SANS}`;
   ctx.fillStyle = palette.hudText;

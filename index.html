@@ -8,47 +8,109 @@
   <body>
     <div id="app">
       <div id="online-bar" class="static-only hidden" role="region" aria-label="GitHub repository loader">
-        <form id="gh-form" class="gh-form" autocomplete="off">
-          <input
-            id="gh-repo-input"
-            class="online-input online-input-repo"
-            type="text"
-            placeholder="owner/repo or GitHub URL"
-            aria-label="GitHub repository"
-            spellcheck="false"
-          />
-          <input
-            id="gh-since-input"
-            class="online-input online-input-since"
-            type="date"
-            aria-label="Since date"
-            title="Optional start date (e.g. 2026-01-01)"
-          />
-          <input
-            id="gh-token-input"
-            class="online-input online-input-token"
-            type="password"
-            placeholder="PAT (optional, RAM only)"
-            aria-label="Optional GitHub token kept in memory only"
-            autocomplete="new-password"
-            spellcheck="false"
-            title="Optional read-only PAT kept strictly in memory (never saved or shared)"
-          />
-          <button id="btn-gh-load" class="primary-btn online-btn" type="submit">Generate</button>
-        </form>
-        <div class="online-actions">
-          <button id="btn-poster-16x9" class="seg-btn online-action-btn" type="button" title="Download 16:9 Year-in-Code PNG poster">
-            Poster 16:9
-          </button>
-          <button id="btn-poster-9x16" class="seg-btn online-action-btn" type="button" title="Download 9:16 Year-in-Code PNG poster">
-            Poster 9:16
-          </button>
-          <button id="btn-copy-link" class="seg-btn online-action-btn" type="button" title="Copy shareable link (never includes PAT)">
-            Copy Link
-          </button>
-          <button id="btn-copy-yaml" class="seg-btn online-action-btn" type="button" title="Copy GitHub Action README YAML">
-            Copy Action YAML
-          </button>
+        <div class="online-top-row">
+          <div class="control-group mode-toggle" role="group" aria-label="View mode">
+            <button class="seg-btn active" data-mode-btn="single" type="button">Single</button>
+            <button class="seg-btn" data-mode-btn="battle" type="button">Battle</button>
+          </div>
+          <form id="gh-form" class="gh-form" autocomplete="off">
+            <div id="single-repo-wrap" class="repo-input-group">
+              <input
+                id="gh-repo-input"
+                class="online-input online-input-repo"
+                type="text"
+                placeholder="owner/repo or GitHub URL"
+                aria-label="GitHub repository"
+                spellcheck="false"
+              />
+            </div>
+            <div id="battle-repo-wrap" class="repo-input-group hidden">
+              <input
+                id="battle-repo-a"
+                class="online-input online-input-repo"
+                type="text"
+                placeholder="vuejs/core"
+                aria-label="First GitHub repository"
+                spellcheck="false"
+              />
+              <span class="vs-pill" aria-hidden="true">VS</span>
+              <input
+                id="battle-repo-b"
+                class="online-input online-input-repo"
+                type="text"
+                placeholder="facebook/react"
+                aria-label="Second GitHub repository"
+                spellcheck="false"
+              />
+            </div>
+            <input
+              id="gh-token-input"
+              class="online-input online-input-token"
+              type="password"
+              placeholder="PAT (RAM only)"
+              aria-label="Optional GitHub token kept in memory only"
+              autocomplete="new-password"
+              spellcheck="false"
+              title="Optional read-only PAT kept strictly in memory (never saved or shared)"
+            />
+            <button id="btn-gh-load" class="primary-btn online-btn" type="submit">Generate</button>
+          </form>
+        </div>
+        <div class="online-bottom-row">
+          <div class="window-controls">
+            <div class="control-group window-group" role="group" aria-label="Time window">
+              <button class="seg-btn active" data-window-btn="2026" type="button">2026</button>
+              <button class="seg-btn" data-window-btn="30d" type="button">30D</button>
+              <button class="seg-btn" data-window-btn="90d" type="button">90D</button>
+              <button class="seg-btn" data-window-btn="custom" type="button">Custom</button>
+            </div>
+            <input
+              id="gh-since-input"
+              class="online-input online-input-since"
+              type="date"
+              value="2026-01-01"
+              aria-label="Since date"
+              title="Start date (UTC)"
+            />
+            <input
+              id="gh-until-input"
+              class="online-input online-input-since hidden"
+              type="date"
+              aria-label="Until date"
+              title="Optional end date (UTC)"
+            />
+            <span id="api-quota-badge" class="quota-badge" title="Unauthenticated GitHub API limit is 60 req/hr per IP. Paste a PAT (RAM only) for 5,000 req/hr.">
+              Anon 60/hr
+            </span>
+          </div>
+          <div id="single-actions" class="online-actions">
+            <button id="btn-poster-16x9" class="seg-btn online-action-btn" type="button" title="Download 16:9 PNG poster (1600×900)">
+              Poster 16:9
+            </button>
+            <button id="btn-poster-9x16" class="seg-btn online-action-btn" type="button" title="Download 9:16 PNG poster (1080×1920)">
+              Poster 9:16
+            </button>
+            <button id="btn-card-ph" class="seg-btn online-action-btn" type="button" title="Download 1270×760 Product Hunt / OG social card PNG">
+              Card 1270×760
+            </button>
+            <button id="btn-copy-link" class="seg-btn online-action-btn" type="button" title="Copy shareable link (never includes PAT)">
+              Copy Link
+            </button>
+            <button id="btn-copy-yaml" class="seg-btn online-action-btn" type="button" title="Copy GitHub Action README YAML">
+              Action YAML
+            </button>
+          </div>
+          <div id="battle-actions" class="online-actions hidden">
+            <button id="btn-battle-16x9" class="seg-btn online-action-btn" type="button" title="Download 16:9 Battle PNG poster (1600×900)">
+              Battle 16:9
+            </button>
+            <button id="btn-battle-ph" class="seg-btn online-action-btn" type="button" title="Download 1270×760 Battle social card PNG">
+              Card 1270×760
+            </button>
+            <button id="btn-battle-copy-link" class="seg-btn online-action-btn" type="button" title="Copy Battle shareable link (never includes PAT)">
+              Copy Link
+            </button>
+          </div>
         </div>
       </div>
 
@@ -75,6 +137,17 @@
                   <span id="export-progress-detail" class="mono-readout">0%</span>
                   <button id="btn-cancel-export" class="seg-btn">Cancel</button>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="battle-stage" class="hidden" aria-label="Repository battle comparison">
+          <canvas id="battle-canvas"></canvas>
+          <div id="battle-overlay" class="hidden">
+            <div class="status-card">
+              <div class="status-top">
+                <div class="status-spinner"></div>
+                <div id="battle-status-text">Loading battle comparison…</div>
               </div>
             </div>
           </div>

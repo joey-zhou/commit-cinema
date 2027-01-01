@@ -13,8 +13,8 @@
 
 [English](./README.md) | 简体中文 | [5 秒在线生成年度海报](https://joey-zhou.github.io/commit-cinema/) | [GitHub Action 市场](https://github.com/marketplace/actions/commit-cinema-git-evolution-poster-video)
 
-> **零安装，5 秒在浏览器生成任意公开仓库的 2026 Year-in-Code 海报与 60fps 演进动画：**
-> 打开 [joey-zhou.github.io/commit-cinema](https://joey-zhou.github.io/commit-cinema/) 粘贴 `owner/repo`（或直接访问 `?repo=owner/repo&since=2026-01-01&aspect=16:9`）。
+> **零安装，浏览器一键生成任意公开仓库演进海报或发起双仓 PK 对比：**
+> 打开 [joey-zhou.github.io/commit-cinema](https://joey-zhou.github.io/commit-cinema/) 输入 `owner/repo`（如 `?repo=owner/repo&window=30d&aspect=16:9`），或直接访问 `?compare=vuejs/core,facebook/react&window=90d` 开启 **双仓库 PK 对比模式**。
 > 私有仓库或完整 diff 历史请本地执行 `npx commit-cinema .`（100% 离线，零外网请求）。
 
 <br />
@@ -103,7 +103,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: joey-zhou/commit-cinema@v0.3.0
+      - uses: joey-zhou/commit-cinema@v0.4.0
         with:
           output: docs/assets/evolution-poster.png
           since: 2026-01-01
@@ -134,6 +134,17 @@ jobs:
 | `--no-headless` | 使用可见浏览器而非无头模式执行 `--export` |
 | `--no-watermark` | 隐藏右下角极简 `commit-cinema` 水印 |
 | `--json <file>` | 仅导出紧凑 `TimelinePayload` JSON 并退出 |
+
+---
+
+## 双仓库 PK 对比、多时间窗与 Product Hunt 社交卡片
+
+静态网页版（GitHub Pages 与 HuggingFace Static Space `zzq980308/commit-cinema`）支持全年高频传播与对比分析：
+
+- **双仓库 PK 对比模式（Battle）**：在顶栏切换至 `Battle`（或直达 `?compare=ownerA/repoA,ownerB/repoB`），同屏对比两个公开仓库的提交节奏、UTC 活跃峰值时段（含滚动 3 小时峰值窗）、文件规模演化与 Human vs AI 协作提交占比；支持一键导出 **16:9（1600×900）** 战报 PNG、**1270×760** 社交卡片 PNG 与不含 PAT 的分享链接。
+- **多时间窗口快捷切换**：支持 `2026` / `30D` / `90D` / `Custom`（`since` / `until`）一键切换，并通过 `?window=2026|30d|90d|custom` 保留在分享链接中。
+- **Product Hunt / OG 社交卡片（1270×760）**：一键导出专为 Product Hunt 展示图与社交分享链接比例优化的无锯齿高清 PNG 卡片。
+- **内存级缓存与配额提示**：同一刷新周期内重复切换视图、换主题或导图自动复用内存级会话缓存（15 分钟 TTL、并发请求去重），顶栏实时显示剩余 API 配额与重置倒计时；可选 PAT 严格仅存内存，绝不写入 URL 或 `localStorage`。
 
 ---
 
@@ -179,6 +190,7 @@ flowchart LR
 - [x] **v0.1.0 GitHub 首发**：公开仓库、在线体验页与零配置 `npx github:joey-zhou/commit-cinema`
 - [x] **v0.2.0 GitHub Action、年度海报与个人过滤**：新增可复用 `action.yml`、16:9 / 9:16 年度总结 PNG 海报导出、`--author` / `--branch` 过滤与在线页面拖入 `--json` 本地回放
 - [x] **v0.3.0 零安装在线模式与样例扩充**：静态 Pages 模式支持 `?repo=owner/repo` 直调公开仓库（本地 CLI 保持 0 外网请求）、一键下载 16:9 / 9:16 PNG 海报、复制分享链接与 GitHub Action YAML，并新增 2 份 AI 协作高活跃仓库样例
+- [x] **v0.4.0 双仓 PK 对比、滚动时间窗与 PH 社交卡片**：新增 `?compare=ownerA/repoA,ownerB/repoB` 双仓库 PK 模式、`2026` / `30D` / `90D` / `Custom` 时间窗预设、`1270×760` Product Hunt / OG 社交卡片 PNG 导出，以及内存级 API 会话缓存与实时配额提示
 - [ ] **社区生态拓展**：npm 正式发包与更多顶流开源仓案例库
 
 ---

@@ -20,8 +20,28 @@ const DETAIL_CONCURRENCY = 6;
 const ANON_MIN_REMAINING_FOR_DETAILS = 22;
 const ANON_DETAIL_RESERVE = 12;
 const ANON_MAX_DETAILS = 10;
+const ANON_LEAN_MAX_DETAILS = 4;
+const ANON_PAGE_STOP_RESERVE = 8;
 const AUTH_MIN_REMAINING_FOR_DETAILS = 200;
 const AUTH_MAX_DETAILS = 60;
+const CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 16;
+
+export type TimeWindowPreset = "2026" | "30d" | "90d" | "custom";
+
+export interface ResolvedTimeWindow {
+  preset: TimeWindowPreset;
+  since?: string;
+  until?: string;
+  label: string;
+}
+
+export interface GitHubRateLimitStatus {
+  remaining: number | null;
+  limit: number | null;
+  resetAtMs: number | null;
+  authenticated: boolean;
+}
 
 export interface ParsedGitHubRepo {
   owner: string;
@@ -32,9 +52,14 @@ export interface ParsedGitHubRepo {
 export interface GitHubLoadOptions {
   repoInput: string;
   since?: string;
+  until?: string;
   /** Optional PAT strictly kept in memory and sent only in the Authorization header. */
   token?: string;
   durationSec?: number;
+  /** Limit unauthenticated page/detail budget so Battle comparisons stay gentle on IP quota. */
+  preferLeanQuota?: boolean;
+  /** Bypass the in-memory session cache (e.g. explicit manual reload). */
+  bypassCache?: boolean;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
@@ -47,7 +72,42 @@ export interface GitHubLoadResult {
   detailedCommits: number;
   treeSeeded: boolean;
   rateLimitRemaining: number | null;
+  rateLimitLimit: number | null;
+  rateLimitResetAtMs: number | null;
+  pagesFetched: number;
+  truncatedByPageLimit: boolean;
+  truncatedByQuota: boolean;
+  fromCache: boolean;
   elapsedMs: number;
+}
+
+interface CacheEntry {
+  cachedAt: number;
+  result: GitHubLoadResult;
+}
+
+const timelineSessionCache = new Map<string, CacheEntry>();
+const inflightRequests = new Map<string, Promise<GitHubLoadResult>>();
+let lastRateLimitStatus: GitHubRateLimitStatus = {
+  remaining: null,
+  limit: null,
+  resetAtMs: null,
+  authenticated: false,
+};
+
+export function clearGitHubCache(): void {
+  timelineSessionCache.clear();
+  inflightRequests.clear();
+  lastRateLimitStatus = {
+    remaining: null,
+    limit: null,
+    resetAtMs: null,
+    authenticated: false,
+  };
+}
+
+export function getGitHubRateLimitStatus(): GitHubRateLimitStatus {
+  return { ...lastRateLimitStatus };
 }
 
 interface GitHubCommitItem {
@@ -150,9 +210,90 @@ export function normalizeSinceParam(raw?: string | null): string | undefined {
   return new Date(parsed).toISOString();
 }
 
+export function normalizeUntilParam(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+
+  const dateMatch = DATE_ONLY_RE.exec(trimmed);
+  if (dateMatch) {
+    const iso = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}T23:59:59Z`;
+    const parsed = Date.parse(iso);
+    if (!Number.isFinite(parsed)) return undefined;
+    const check = new Date(parsed).toISOString().slice(0, 10);
+    return check === trimmed ? iso : undefined;
+  }
+
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return undefined;
+  return new Date(parsed).toISOString();
+}
+
 export function extractDateInputValue(raw?: string | null): string {
   const iso = normalizeSinceParam(raw);
   return iso ? iso.slice(0, 10) : "";
+}
+
+function formatUtcDateOnly(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+/**
+ * Resolve quick time-window presets into UTC date bounds used consistently by Single & Battle modes.
+ */
+export function resolveTimeWindow(
+  preset: TimeWindowPreset,
+  customSince?: string | null,
+  customUntil?: string | null,
+  now: Date = new Date(),
+): ResolvedTimeWindow {
+  if (preset === "2026") {
+    return {
+      preset: "2026",
+      since: "2026-01-01",
+      until: "2026-12-31",
+      label: "2026 YEAR IN CODE",
+    };
+  }
+  if (preset === "30d" || preset === "90d") {
+    const days = preset === "30d" ? 30 : 90;
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - days));
+    return {
+      preset,
+      since: formatUtcDateOnly(start),
+      until: undefined,
+      label: preset === "30d" ? "LAST 30 DAYS" : "LAST 90 DAYS",
+    };
+  }
+  let since = extractDateInputValue(customSince) || undefined;
+  let until = extractDateInputValue(customUntil) || undefined;
+  if (since && until && since > until) {
+    [since, until] = [until, since];
+  }
+  return {
+    preset: "custom",
+    since,
+    until,
+    label: since || until ? "CUSTOM WINDOW" : "RECENT EVOLUTION",
+  };
+}
+
+export function parseTimeWindowPreset(raw?: string | null): TimeWindowPreset | null {
+  const v = raw?.trim().toLowerCase();
+  if (v === "2026" || v === "30d" || v === "90d" || v === "custom") return v;
+  return null;
+}
+
+/**
+ * Parse `?compare=ownerA/repoA,ownerB/repoB` into two normalized GitHub repository descriptors.
+ */
+export function parseCompareParam(raw?: string | null): [ParsedGitHubRepo, ParsedGitHubRepo] | null {
+  if (!raw) return null;
+  const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (parts.length !== 2) return null;
+  const left = parseGitHubRepoInput(parts[0]);
+  const right = parseGitHubRepoInput(parts[1]);
+  if (!left || !right) return null;
+  return [left, right];
 }
 
 /**
@@ -224,7 +365,14 @@ export function formatGitHubApiError(
  */
 export function buildShareUrl(
   baseHref: string,
-  options: { repo?: string; demo?: string; since?: string; aspect: AspectRatio },
+  options: {
+    repo?: string;
+    demo?: string;
+    since?: string;
+    until?: string;
+    window?: TimeWindowPreset;
+    aspect: AspectRatio;
+  },
 ): string {
   const url = new URL(baseHref);
   url.search = "";
@@ -234,11 +382,53 @@ export function buildShareUrl(
   } else if (options.demo) {
     url.searchParams.set("demo", options.demo);
   }
+  if (options.window) {
+    url.searchParams.set("window", options.window);
+  }
   const sinceDate = extractDateInputValue(options.since);
   if (sinceDate) {
     url.searchParams.set("since", sinceDate);
   }
+  const untilDate = extractDateInputValue(options.until);
+  if (untilDate) {
+    url.searchParams.set("until", untilDate);
+  }
   url.searchParams.set("aspect", options.aspect);
+  return url.toString();
+}
+
+/**
+ * Build a shareable Battle comparison URL (strictly never includes any PAT/token).
+ */
+export function buildBattleShareUrl(
+  baseHref: string,
+  options: {
+    repoA: string;
+    repoB: string;
+    window?: TimeWindowPreset;
+    since?: string;
+    until?: string;
+    theme?: CinemaTheme;
+  },
+): string {
+  const url = new URL(baseHref);
+  url.search = "";
+  url.hash = "";
+  url.searchParams.set("compare", `${options.repoA},${options.repoB}`);
+  if (options.window) {
+    url.searchParams.set("window", options.window);
+  }
+  const sinceDate = extractDateInputValue(options.since);
+  if (sinceDate) {
+    url.searchParams.set("since", sinceDate);
+  }
+  const untilDate = extractDateInputValue(options.until);
+  if (untilDate) {
+    url.searchParams.set("until", untilDate);
+  }
+  if (options.theme) {
+    url.searchParams.set("theme", options.theme);
+  }
   return url.toString();
 }
 
@@ -266,7 +456,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: joey-zhou/commit-cinema@v0.3.0
+      - uses: joey-zhou/commit-cinema@v0.4.0
         with:
           output: docs/assets/evolution-poster.png${sinceLine}
           aspect: "${options.aspect}"
@@ -397,6 +587,41 @@ function pickDetailCommitIndices(
   return Array.from(selected).sort((a, b) => a - b);
 }
 
+function recordRateLimitHeaders(headers: Headers, authenticated: boolean): {
+  remaining: number | null;
+  limit: number | null;
+  resetAtMs: number | null;
+} {
+  const remRaw = headers.get("x-ratelimit-remaining");
+  const limRaw = headers.get("x-ratelimit-limit");
+  const resetRaw = headers.get("x-ratelimit-reset");
+  const remaining = remRaw !== null && Number.isFinite(Number(remRaw)) ? Number(remRaw) : null;
+  const limit = limRaw !== null && Number.isFinite(Number(limRaw)) ? Number(limRaw) : null;
+  const resetAtMs = resetRaw !== null && Number.isFinite(Number(resetRaw)) ? Number(resetRaw) * 1000 : null;
+
+  if (remaining !== null || limit !== null || resetAtMs !== null) {
+    lastRateLimitStatus = {
+      remaining: remaining ?? lastRateLimitStatus.remaining,
+      limit: limit ?? lastRateLimitStatus.limit,
+      resetAtMs: resetAtMs ?? lastRateLimitStatus.resetAtMs,
+      authenticated,
+    };
+  }
+  return { remaining, limit, resetAtMs };
+}
+
+function storeCacheEntry(key: string, result: GitHubLoadResult): void {
+  if (timelineSessionCache.has(key)) {
+    timelineSessionCache.delete(key);
+  }
+  timelineSessionCache.set(key, { cachedAt: Date.now(), result });
+  while (timelineSessionCache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = timelineSessionCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    timelineSessionCache.delete(oldestKey);
+  }
+}
+
 /**
  * Fetch a public GitHub repository's commits, tags, and module structure directly in the browser.
  * Strictly intended for static GitHub Pages mode; never invoked by the local offline CLI.
@@ -404,7 +629,6 @@ function pickDetailCommitIndices(
 export async function loadGitHubRepoTimeline(
   options: GitHubLoadOptions,
 ): Promise<GitHubLoadResult> {
-  const t0 = performance.now();
   const parsed = parseGitHubRepoInput(options.repoInput);
   if (!parsed) {
     throw new Error('Enter a valid "owner/repo" or GitHub repository URL.');
@@ -414,186 +638,259 @@ export async function loadGitHubRepoTimeline(
   const token = options.token?.trim() || "";
   const hasToken = token.length > 0;
   const sinceIso = normalizeSinceParam(options.since);
-  const maxPages = hasToken ? 5 : 3;
+  const untilIso = normalizeUntilParam(options.until);
+  const durationSec = options.durationSec ?? 20;
+  // Never store the raw PAT in cache keys; only separate anonymous vs authenticated buckets.
+  const cacheKey = `${parsed.fullName.toLowerCase()}|s=${sinceIso ?? ""}|u=${untilIso ?? ""}|d=${durationSec}|a=${hasToken ? "1" : "0"}`;
 
-  const headers: Record<string, string> = {
-    Accept: "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-  };
-  if (hasToken) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-
-  let rateLimitRemaining: number | null = null;
-
-  const requestJson = async <T>(url: string, allowMissing = false): Promise<{ data: T | null; headers: Headers }> => {
-    const res = await fetchImpl(url, {
-      headers,
-      signal: options.signal,
-    });
-    const remHeader = res.headers.get("x-ratelimit-remaining");
-    if (remHeader !== null && Number.isFinite(Number(remHeader))) {
-      rateLimitRemaining = Number(remHeader);
+  if (!options.bypassCache) {
+    const cached = timelineSessionCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
+      // Refresh LRU insertion order.
+      timelineSessionCache.delete(cacheKey);
+      timelineSessionCache.set(cacheKey, cached);
+      return { ...cached.result, fromCache: true, elapsedMs: 0 };
     }
-    if (!res.ok) {
-      if (allowMissing && (res.status === 404 || res.status === 409)) {
-        return { data: null, headers: res.headers };
-      }
-      let message: string | undefined;
-      try {
-        const errBody = (await res.json()) as { message?: string };
-        message = typeof errBody?.message === "string" ? errBody.message : undefined;
-      } catch {
-        message = undefined;
-      }
-      throw formatGitHubApiError(res.status, res.headers, parsed.fullName, message);
-    }
-    const data = (await res.json()) as T;
-    return { data, headers: res.headers };
-  };
-
-  // 1. Fetch recent commits (paginated newest-first, then reversed to chronological order).
-  const apiCommits: GitHubCommitItem[] = [];
-  let nextUrl: string | null =
-    `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/commits?per_page=100` +
-    (sinceIso ? `&since=${encodeURIComponent(sinceIso)}` : "");
-
-  for (let page = 1; page <= maxPages && nextUrl; page++) {
-    options.onProgress?.(`Fetching commits for ${parsed.fullName} (page ${page}/${maxPages})…`);
-    const { data, headers: resHeaders } = await requestJson<GitHubCommitItem[]>(nextUrl);
-    if (!data || data.length === 0) break;
-    apiCommits.push(...data);
-    if (data.length < 100) break;
-    nextUrl = parseLinkNextUrl(resHeaders.get("link"));
-  }
-
-  if (apiCommits.length === 0) {
-    throw new Error(
-      sinceIso
-        ? `No commits found in ${parsed.fullName} since ${sinceIso.slice(0, 10)}.`
-        : `No commits found in ${parsed.fullName}.`,
-    );
-  }
-
-  const rawCommits = apiCommits.reverse().map(toRawCommit);
-  const hashToTimestamp = new Map<string, number>();
-  for (const c of rawCommits) {
-    hashToTimestamp.set(c.hash, c.timestamp);
-  }
-
-  // 2. Fetch repository tags (1 request) and match against loaded commit hashes.
-  options.onProgress?.(`Loading tags for ${parsed.fullName}…`);
-  const tags: GitTag[] = [];
-  const taggedHashes = new Set<string>();
-  const tagsRes = await requestJson<GitHubTagItem[]>(
-    `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/tags?per_page=100`,
-    true,
-  );
-  if (tagsRes.data) {
-    for (const t of tagsRes.data) {
-      const sha = t.commit?.sha;
-      if (!t.name || !sha) continue;
-      const ts = hashToTimestamp.get(sha);
-      if (ts === undefined) continue;
-      tags.push({ name: t.name, commitHash: sha, timestamp: ts });
-      taggedHashes.add(sha);
+    const existing = inflightRequests.get(cacheKey);
+    if (existing) {
+      const res = await existing;
+      return { ...res, fromCache: true, elapsedMs: 0 };
     }
   }
 
-  // 3. Budget per-commit detail fetches tightly so unauthenticated visitors don't blow 60 req/hr.
-  const detailBudget = (() => {
-    const rem = rateLimitRemaining;
+  const runFetch = async (): Promise<GitHubLoadResult> => {
+    const t0 = performance.now();
+    const maxPages = hasToken ? 5 : options.preferLeanQuota ? 2 : 3;
+
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
     if (hasToken) {
-      if (rem !== null && rem < AUTH_MIN_REMAINING_FOR_DETAILS) {
-        return Math.min(rawCommits.length, Math.max(0, rem - 20), 10);
-      }
-      return Math.min(rawCommits.length, AUTH_MAX_DETAILS);
+      headers.Authorization = `Bearer ${token}`;
     }
-    if (rem === null || rem < ANON_MIN_REMAINING_FOR_DETAILS) {
-      return 0;
-    }
-    return Math.min(rawCommits.length, ANON_MAX_DETAILS, rem - ANON_DETAIL_RESERVE);
-  })();
 
-  let treeSeeded = false;
-  if (rawCommits.length > detailBudget) {
-    options.onProgress?.(`Scanning architecture tree for ${parsed.fullName}…`);
-    const treeRes = await requestJson<GitHubTreeResponse>(
-      `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/git/trees/HEAD?recursive=1`,
-      true,
-    );
-    const blobPaths = (treeRes.data?.tree ?? [])
-      .filter((entry) => entry.type === "blob" && typeof entry.path === "string" && entry.path.length > 0)
-      .map((entry) => entry.path!)
-      .sort();
+    let rateLimitRemaining: number | null = null;
+    let rateLimitLimit: number | null = null;
+    let rateLimitResetAtMs: number | null = null;
 
-    if (blobPaths.length > 0) {
-      const sampled = sampleEvenly(blobPaths, MAX_TREE_SEED_FILES);
-      // Seed real repository structure on commit 0 so modules and poster counts stay grounded.
-      rawCommits[0].files = sampled.map((path) => ({
-        path,
-        status: "A",
-        additions: 0,
-        deletions: 0,
-        isBinary: false,
-      }));
-      treeSeeded = true;
-    }
-  }
+    const requestJson = async <T>(url: string, allowMissing = false): Promise<{ data: T | null; headers: Headers }> => {
+      const res = await fetchImpl(url, {
+        headers,
+        signal: options.signal,
+      });
+      const rl = recordRateLimitHeaders(res.headers, hasToken);
+      if (rl.remaining !== null) rateLimitRemaining = rl.remaining;
+      if (rl.limit !== null) rateLimitLimit = rl.limit;
+      if (rl.resetAtMs !== null) rateLimitResetAtMs = rl.resetAtMs;
 
-  const detailIndices = pickDetailCommitIndices(rawCommits, taggedHashes, detailBudget, treeSeeded);
-  let detailedCommits = 0;
-
-  if (detailIndices.length > 0) {
-    options.onProgress?.(`Loading ${detailIndices.length} commit diffs for ${parsed.fullName}…`);
-    let cursor = 0;
-    let stopDetails = false;
-
-    const worker = async (): Promise<void> => {
-      while (!stopDetails) {
-        if (options.signal?.aborted) return;
-        const pos = cursor++;
-        if (pos >= detailIndices.length) return;
-        if (!hasToken && rateLimitRemaining !== null && rateLimitRemaining <= ANON_DETAIL_RESERVE) {
-          stopDetails = true;
-          return;
+      if (!res.ok) {
+        if (allowMissing && (res.status === 404 || res.status === 409)) {
+          return { data: null, headers: res.headers };
         }
-        const commitIdx = detailIndices[pos];
-        const commit = rawCommits[commitIdx];
+        let message: string | undefined;
         try {
-          const detailRes = await requestJson<GitHubCommitItem>(
-            `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/commits/${encodeURIComponent(commit.hash)}`,
-            true,
-          );
-          if (detailRes.data?.files) {
-            commit.files = convertGitHubFiles(detailRes.data.files);
-            detailedCommits++;
-          }
+          const errBody = (await res.json()) as { message?: string };
+          message = typeof errBody?.message === "string" ? errBody.message : undefined;
         } catch {
-          // Stop pulling optional diffs gracefully if rate limit tightens mid-batch.
-          stopDetails = true;
-          return;
+          message = undefined;
         }
+        throw formatGitHubApiError(res.status, res.headers, parsed.fullName, message);
       }
+      const data = (await res.json()) as T;
+      return { data, headers: res.headers };
     };
 
-    const workers = Array.from({ length: Math.min(DETAIL_CONCURRENCY, detailIndices.length) }, () => worker());
-    await Promise.all(workers);
+    // 1. Fetch recent commits (paginated newest-first, then reversed to chronological order).
+    const apiCommits: GitHubCommitItem[] = [];
+    const query = new URLSearchParams({ per_page: "100" });
+    if (sinceIso) query.set("since", sinceIso);
+    if (untilIso) query.set("until", untilIso);
+
+    let nextUrl: string | null =
+      `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/commits?${query.toString()}`;
+    let pagesFetched = 0;
+    let truncatedByPageLimit = false;
+    let truncatedByQuota = false;
+
+    for (let page = 1; page <= maxPages && nextUrl; page++) {
+      if (page > 1 && !hasToken && rateLimitRemaining !== null && rateLimitRemaining <= ANON_PAGE_STOP_RESERVE) {
+        truncatedByQuota = true;
+        break;
+      }
+      options.onProgress?.(`Fetching commits for ${parsed.fullName} (page ${page}/${maxPages})…`);
+      const { data, headers: resHeaders } = await requestJson<GitHubCommitItem[]>(nextUrl);
+      pagesFetched++;
+      if (!data || data.length === 0) {
+        nextUrl = null;
+        break;
+      }
+      apiCommits.push(...data);
+      if (data.length < 100) {
+        nextUrl = null;
+        break;
+      }
+      nextUrl = parseLinkNextUrl(resHeaders.get("link"));
+      if (page === maxPages && nextUrl) {
+        truncatedByPageLimit = true;
+      }
+    }
+
+    if (apiCommits.length === 0) {
+      const rangeNote = sinceIso && untilIso
+        ? ` between ${sinceIso.slice(0, 10)} and ${untilIso.slice(0, 10)}`
+        : sinceIso
+          ? ` since ${sinceIso.slice(0, 10)}`
+          : untilIso
+            ? ` until ${untilIso.slice(0, 10)}`
+            : "";
+      throw new Error(`No commits found in ${parsed.fullName}${rangeNote}.`);
+    }
+
+    const rawCommits = apiCommits.reverse().map(toRawCommit);
+    const hashToTimestamp = new Map<string, number>();
+    for (const c of rawCommits) {
+      hashToTimestamp.set(c.hash, c.timestamp);
+    }
+
+    // 2. Fetch repository tags (1 request) when quota allows.
+    const tags: GitTag[] = [];
+    const taggedHashes = new Set<string>();
+    if (hasToken || rateLimitRemaining === null || rateLimitRemaining > 4) {
+      options.onProgress?.(`Loading tags for ${parsed.fullName}…`);
+      const tagsRes = await requestJson<GitHubTagItem[]>(
+        `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/tags?per_page=100`,
+        true,
+      );
+      if (tagsRes.data) {
+        for (const t of tagsRes.data) {
+          const sha = t.commit?.sha;
+          if (!t.name || !sha) continue;
+          const ts = hashToTimestamp.get(sha);
+          if (ts === undefined) continue;
+          tags.push({ name: t.name, commitHash: sha, timestamp: ts });
+          taggedHashes.add(sha);
+        }
+      }
+    }
+
+    // 3. Budget per-commit detail fetches tightly so unauthenticated visitors don't blow 60 req/hr.
+    const detailBudget = (() => {
+      const rem = rateLimitRemaining;
+      if (hasToken) {
+        if (rem !== null && rem < AUTH_MIN_REMAINING_FOR_DETAILS) {
+          return Math.min(rawCommits.length, Math.max(0, rem - 20), 10);
+        }
+        return Math.min(rawCommits.length, AUTH_MAX_DETAILS);
+      }
+      if (rem === null || rem < ANON_MIN_REMAINING_FOR_DETAILS) {
+        return 0;
+      }
+      const cap = options.preferLeanQuota ? ANON_LEAN_MAX_DETAILS : ANON_MAX_DETAILS;
+      return Math.min(rawCommits.length, cap, rem - ANON_DETAIL_RESERVE);
+    })();
+
+    let treeSeeded = false;
+    if (rawCommits.length > detailBudget && (hasToken || rateLimitRemaining === null || rateLimitRemaining > 5)) {
+      options.onProgress?.(`Scanning architecture tree for ${parsed.fullName}…`);
+      const treeRes = await requestJson<GitHubTreeResponse>(
+        `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/git/trees/HEAD?recursive=1`,
+        true,
+      );
+      const blobPaths = (treeRes.data?.tree ?? [])
+        .filter((entry) => entry.type === "blob" && typeof entry.path === "string" && entry.path.length > 0)
+        .map((entry) => entry.path!)
+        .sort();
+
+      if (blobPaths.length > 0) {
+        const sampled = sampleEvenly(blobPaths, MAX_TREE_SEED_FILES);
+        // Seed real repository structure on commit 0 so modules and poster counts stay grounded.
+        rawCommits[0].files = sampled.map((path) => ({
+          path,
+          status: "A",
+          additions: 0,
+          deletions: 0,
+          isBinary: false,
+        }));
+        treeSeeded = true;
+      }
+    }
+
+    const detailIndices = pickDetailCommitIndices(rawCommits, taggedHashes, detailBudget, treeSeeded);
+    let detailedCommits = 0;
+
+    if (detailIndices.length > 0) {
+      options.onProgress?.(`Loading ${detailIndices.length} commit diffs for ${parsed.fullName}…`);
+      let cursor = 0;
+      let stopDetails = false;
+
+      const worker = async (): Promise<void> => {
+        while (!stopDetails) {
+          if (options.signal?.aborted) return;
+          const pos = cursor++;
+          if (pos >= detailIndices.length) return;
+          if (!hasToken && rateLimitRemaining !== null && rateLimitRemaining <= ANON_DETAIL_RESERVE) {
+            stopDetails = true;
+            return;
+          }
+          const commitIdx = detailIndices[pos];
+          const commit = rawCommits[commitIdx];
+          try {
+            const detailRes = await requestJson<GitHubCommitItem>(
+              `${GITHUB_API_BASE}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/commits/${encodeURIComponent(commit.hash)}`,
+              true,
+            );
+            if (detailRes.data?.files) {
+              commit.files = convertGitHubFiles(detailRes.data.files);
+              detailedCommits++;
+            }
+          } catch {
+            // Stop pulling optional diffs gracefully if rate limit tightens mid-batch.
+            stopDetails = true;
+            return;
+          }
+        }
+      };
+
+      const workers = Array.from({ length: Math.min(DETAIL_CONCURRENCY, detailIndices.length) }, () => worker());
+      await Promise.all(workers);
+    }
+
+    const { commits: attributed, summary } = attributeCommits(rawCommits);
+    const payload = compressTimeline(attributed, tags, summary, {
+      repoName: parsed.fullName,
+      durationSec,
+    });
+
+    const result: GitHubLoadResult = {
+      payload,
+      repoFullName: parsed.fullName,
+      commitsFetched: rawCommits.length,
+      detailedCommits,
+      treeSeeded,
+      rateLimitRemaining,
+      rateLimitLimit,
+      rateLimitResetAtMs,
+      pagesFetched,
+      truncatedByPageLimit,
+      truncatedByQuota,
+      fromCache: false,
+      elapsedMs: Number((performance.now() - t0).toFixed(1)),
+    };
+
+    if (!options.signal?.aborted) {
+      storeCacheEntry(cacheKey, result);
+    }
+    return result;
+  };
+
+  if (options.bypassCache) {
+    return runFetch();
   }
 
-  const { commits: attributed, summary } = attributeCommits(rawCommits);
-  const payload = compressTimeline(attributed, tags, summary, {
-    repoName: parsed.fullName,
-    durationSec: options.durationSec ?? 20,
+  const promise = runFetch().finally(() => {
+    inflightRequests.delete(cacheKey);
   });
-
-  return {
-    payload,
-    repoFullName: parsed.fullName,
-    commitsFetched: rawCommits.length,
-    detailedCommits,
-    treeSeeded,
-    rateLimitRemaining,
-    elapsedMs: Number((performance.now() - t0).toFixed(1)),
-  };
+  inflightRequests.set(cacheKey, promise);
+  return promise;
 }

@@ -4,12 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  buildBattleShareUrl,
   buildGitHubActionYaml,
   buildShareUrl,
+  clearGitHubCache,
+  getGitHubRateLimitStatus,
   loadGitHubRepoTimeline,
   normalizeSinceParam,
+  normalizeUntilParam,
+  parseCompareParam,
   parseGitHubRepoInput,
   parseLinkNextUrl,
+  resolveTimeWindow,
 } from "../src/client/githubLoader.js";
 import {
   GitLogStreamParser,
@@ -389,13 +395,131 @@ describe("GitHub REST online loader", () => {
       aspect: "9:16",
       theme: "cyber-amber",
     });
-    expect(yaml).toContain("joey-zhou/commit-cinema@v0.3.0");
+    expect(yaml).toContain("joey-zhou/commit-cinema@v0.4.0");
     expect(yaml).toContain("since: 2026-01-01");
     expect(yaml).toContain('aspect: "9:16"');
     expect(yaml).toContain("theme: cyber-amber");
+
+    expect(normalizeUntilParam("2026-12-31")).toBe("2026-12-31T23:59:59Z");
+    expect(normalizeUntilParam("2026-02-31")).toBeUndefined();
+
+    const refNow = new Date("2027-01-01T10:00:00Z");
+    expect(resolveTimeWindow("2026", null, null, refNow)).toEqual({
+      preset: "2026",
+      since: "2026-01-01",
+      until: "2026-12-31",
+      label: "2026 YEAR IN CODE",
+    });
+    expect(resolveTimeWindow("30d", null, null, refNow).since).toBe("2026-12-02");
+    expect(resolveTimeWindow("90d", null, null, refNow).since).toBe("2026-10-03");
+    // Reversed custom bounds must normalize to chronological order.
+    expect(resolveTimeWindow("custom", "2026-11-01", "2026-05-01", refNow)).toEqual({
+      preset: "custom",
+      since: "2026-05-01",
+      until: "2026-11-01",
+      label: "CUSTOM WINDOW",
+    });
+
+    expect(parseCompareParam("vuejs/core, facebook/react")?.map((r) => r.fullName)).toEqual([
+      "vuejs/core",
+      "facebook/react",
+    ]);
+    expect(parseCompareParam("only-one/repo")).toBeNull();
+    expect(parseCompareParam("a/b,c/..")).toBeNull();
+
+    const battleUrl = buildBattleShareUrl(
+      "https://joey-zhou.github.io/commit-cinema/?token=secret#frag",
+      {
+        repoA: "vuejs/core",
+        repoB: "facebook/react",
+        window: "90d",
+        theme: "obsidian",
+      },
+    );
+    expect(battleUrl).toBe(
+      "https://joey-zhou.github.io/commit-cinema/?compare=vuejs%2Fcore%2Cfacebook%2Freact&window=90d&theme=obsidian",
+    );
+    expect(battleUrl).not.toContain("secret");
+  });
+
+  it("caches responses in memory, deduplicates concurrent fetches, separates anon vs auth buckets, and stops pagination on low quota", async () => {
+    clearGitHubCache();
+    let callCount = 0;
+    const makeJsonRes = (body: unknown, headers: Record<string, string> = {}): Response =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json", ...headers },
+      });
+
+    const slowFetch: typeof fetch = async (input) => {
+      callCount++;
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/commits?")) {
+        await new Promise((r) => setTimeout(r, 15));
+        const page1 = Array.from({ length: 100 }, (_, i) => ({
+          sha: `c${String(i).padStart(39, "0")}`,
+          commit: {
+            message: `feat: c${i}`,
+            author: { name: "Dev", email: "dev@example.com", date: "2026-12-01T12:00:00Z" },
+            committer: { name: "Dev", email: "dev@example.com", date: "2026-12-01T12:00:00Z" },
+          },
+        }));
+        return makeJsonRes(page1, {
+          "x-ratelimit-remaining": "6",
+          "x-ratelimit-limit": "60",
+          link: '<https://api.github.com/repos/acme/cache/commits?per_page=100&page=2>; rel="next"',
+        });
+      }
+      if (url.includes("/tags?")) return makeJsonRes([], { "x-ratelimit-remaining": "5", "x-ratelimit-limit": "60" });
+      return makeJsonRes({ tree: [] }, { "x-ratelimit-remaining": "4", "x-ratelimit-limit": "60" });
+    };
+
+    const [first, second] = await Promise.all([
+      loadGitHubRepoTimeline({
+        repoInput: "acme/cache",
+        since: "2026-01-01",
+        until: "2026-12-31",
+        fetchImpl: slowFetch,
+      }),
+      loadGitHubRepoTimeline({
+        repoInput: "acme/cache",
+        since: "2026-01-01",
+        until: "2026-12-31",
+        fetchImpl: slowFetch,
+      }),
+    ]);
+
+    expect(callCount).toBe(2); // 1 commits page (stopped by quota guard) + 1 tags (tree skipped at rem=5), deduped across both callers
+    expect(first.truncatedByQuota).toBe(true);
+    expect(first.fromCache).toBe(false);
+    expect(second.fromCache).toBe(true);
+    expect(getGitHubRateLimitStatus().remaining).toBe(5);
+    expect(getGitHubRateLimitStatus().limit).toBe(60);
+
+    // Repeating the request hits session cache with 0 extra fetches.
+    const third = await loadGitHubRepoTimeline({
+      repoInput: "acme/cache",
+      since: "2026-01-01",
+      until: "2026-12-31",
+      fetchImpl: slowFetch,
+    });
+    expect(third.fromCache).toBe(true);
+    expect(callCount).toBe(2);
+
+    // Authenticated requests use a separate cache bucket without storing the raw PAT string.
+    const authRes = await loadGitHubRepoTimeline({
+      repoInput: "acme/cache",
+      since: "2026-01-01",
+      until: "2026-12-31",
+      token: "ghp_testOnlyInMemory",
+      fetchImpl: slowFetch,
+    });
+    expect(authRes.fromCache).toBe(false);
+    expect(callCount).toBeGreaterThan(2);
   });
 
   it("fetches paginated commits, matches tags, reuses AI attribution, and seeds tree paths under low rate limit", async () => {
+    clearGitHubCache();
     const requestedUrls: string[] = [];
     const seenAuthHeaders: Array<string | null> = [];
 

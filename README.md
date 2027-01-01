@@ -13,8 +13,8 @@
 
 English | [简体中文](./README_CN.md) | [Generate Any Repo in 5s](https://joey-zhou.github.io/commit-cinema/) | [GitHub Action](https://github.com/marketplace/actions/commit-cinema-git-evolution-poster-video)
 
-> **Generate any public GitHub repo's 2026 Year-in-Code poster in 5 seconds — zero install, right in your browser:**
-> Open [joey-zhou.github.io/commit-cinema](https://joey-zhou.github.io/commit-cinema/) and paste `owner/repo` (or jump straight in with `?repo=owner/repo&since=2026-01-01&aspect=16:9`).
+> **Generate any public GitHub repo's poster or compare two repos head-to-head — zero install, right in your browser:**
+> Open [joey-zhou.github.io/commit-cinema](https://joey-zhou.github.io/commit-cinema/) and paste `owner/repo` (`?repo=owner/repo&window=30d&aspect=16:9`), or launch **Repo vs Repo Battle** directly via `?compare=vuejs/core,facebook/react&window=90d`.
 > Need **private repos** or unlimited full-diff history? Run `npx commit-cinema .` locally (100% offline, zero external requests).
 
 <br />
@@ -104,7 +104,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: joey-zhou/commit-cinema@v0.3.0
+      - uses: joey-zhou/commit-cinema@v0.4.0
         with:
           output: docs/assets/evolution-poster.png
           since: 2026-01-01
@@ -135,6 +135,17 @@ jobs:
 | `--no-headless` | Open visible browser instead of headless mode for `--export` |
 | `--no-watermark` | Hide the minimal bottom-right `commit-cinema` watermark |
 | `--json <file>` | Export compact `TimelinePayload` JSON and exit |
+
+---
+
+## Online Battle Mode, Time Windows & Social Cards
+
+In the static web showcase (GitHub Pages & HuggingFace Static Space `zzq980308/commit-cinema`), `commit-cinema` goes beyond one-off year-end recaps:
+
+- **Repo vs Repo Battle Mode**: Toggle `Battle` in the top bar (or open `?compare=ownerA/repoA,ownerB/repoB`) to compare two public GitHub repositories side-by-side — commit cadence over a shared timeline, UTC peak activity hours (with rolling 3-hour peak windows), active file scale evolution, and Human vs AI collaboration ratios. Export a **16:9 (1600×900)** Battle poster or **1270×760** social card PNG and copy a PAT-free share link.
+- **Quick Time Windows**: Switch between `2026`, `30D`, `90D`, and `Custom` (`since` / `until`) in one click, preserved in share links via `?window=2026|30d|90d|custom`.
+- **Product Hunt / OG Card (`1270×760`)**: One-click crisp PNG export tailored for Product Hunt gallery thumbnails, X/Twitter, and Open Graph link previews.
+- **RAM-Only Cache & Quota Guard**: Repeated view switches, theme restyling, and PNG exports reuse an in-memory session cache (15 min TTL, deduplicated in-flight requests) without spending extra GitHub API quota; optional read-only PATs stay strictly in RAM and never enter URLs or `localStorage`.
 
 ---
 
@@ -180,6 +191,7 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full rendering pipeli
 - [x] **v0.1.0 GitHub Launch**: Public release with live GitHub Pages demo and zero-config `npx github:joey-zhou/commit-cinema`
 - [x] **v0.2.0 GitHub Action, Poster & Personal Filters**: Reusable composite `action.yml`, 16:9 / 9:16 Year-in-Code PNG poster export, `--author` / `--branch` filters, and browser drag-and-drop `--json` replay
 - [x] **v0.3.0 Zero-Install Online Mode & Expanded Showcase**: Browser-side `?repo=owner/repo` GitHub loader (static Pages only; local CLI stays 100% offline), one-click 16:9 / 9:16 poster download, share links, Action YAML copy, and expanded AI-collaborated demos
+- [x] **v0.4.0 Repo Battle Mode, Rolling Windows & Product Hunt Cards**: Browser-side `?compare=ownerA/repoA,ownerB/repoB` head-to-head comparison, `2026` / `30D` / `90D` / `Custom` window presets, `1270×760` PH/OG social card PNG export, and RAM-only GitHub API session caching with live quota hints
 - [ ] **Community Expansion**: npm registry release & community showcase gallery
 
 ---

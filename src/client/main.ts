@@ -1,5 +1,6 @@
 import "./style.css";
-import { exportSummaryPosterPng } from "../export/posterExporter.js";
+import { exportBattlePosterPng, renderBattleCanvas, type BattleExportVariant } from "../export/battleExporter.js";
+import { exportSummaryPosterPng, type PosterVariant } from "../export/posterExporter.js";
 import {
   exportTimelineVideo,
   inferExportFormat,
@@ -16,12 +17,19 @@ import type {
   TimelineApiResponse,
   TimelinePayload,
 } from "../types.js";
+import { buildBattleComparison, type BattleComparison } from "./battle.js";
 import {
+  buildBattleShareUrl,
   buildGitHubActionYaml,
   buildShareUrl,
   extractDateInputValue,
+  getGitHubRateLimitStatus,
   loadGitHubRepoTimeline,
+  parseCompareParam,
+  parseTimeWindowPreset,
+  resolveTimeWindow,
   type GitHubLoadResult,
+  type TimeWindowPreset,
 } from "./githubLoader.js";
 
 interface DemoManifestEntry {
@@ -139,14 +147,30 @@ class CinemaApp {
   private readonly demoSwitcher = document.getElementById("demo-switcher") as HTMLDivElement;
   private readonly onlineBar = document.getElementById("online-bar") as HTMLDivElement | null;
   private readonly ghForm = document.getElementById("gh-form") as HTMLFormElement | null;
+  private readonly singleRepoWrap = document.getElementById("single-repo-wrap") as HTMLDivElement | null;
+  private readonly battleRepoWrap = document.getElementById("battle-repo-wrap") as HTMLDivElement | null;
   private readonly ghRepoInput = document.getElementById("gh-repo-input") as HTMLInputElement | null;
+  private readonly battleRepoAInput = document.getElementById("battle-repo-a") as HTMLInputElement | null;
+  private readonly battleRepoBInput = document.getElementById("battle-repo-b") as HTMLInputElement | null;
   private readonly ghSinceInput = document.getElementById("gh-since-input") as HTMLInputElement | null;
+  private readonly ghUntilInput = document.getElementById("gh-until-input") as HTMLInputElement | null;
   private readonly ghTokenInput = document.getElementById("gh-token-input") as HTMLInputElement | null;
+  private readonly apiQuotaBadge = document.getElementById("api-quota-badge") as HTMLSpanElement | null;
   private readonly btnGhLoad = document.getElementById("btn-gh-load") as HTMLButtonElement | null;
+  private readonly singleActions = document.getElementById("single-actions") as HTMLDivElement | null;
+  private readonly battleActions = document.getElementById("battle-actions") as HTMLDivElement | null;
   private readonly btnPoster16x9 = document.getElementById("btn-poster-16x9") as HTMLButtonElement | null;
   private readonly btnPoster9x16 = document.getElementById("btn-poster-9x16") as HTMLButtonElement | null;
+  private readonly btnCardPh = document.getElementById("btn-card-ph") as HTMLButtonElement | null;
   private readonly btnCopyLink = document.getElementById("btn-copy-link") as HTMLButtonElement | null;
   private readonly btnCopyYaml = document.getElementById("btn-copy-yaml") as HTMLButtonElement | null;
+  private readonly btnBattle16x9 = document.getElementById("btn-battle-16x9") as HTMLButtonElement | null;
+  private readonly btnBattlePh = document.getElementById("btn-battle-ph") as HTMLButtonElement | null;
+  private readonly btnBattleCopyLink = document.getElementById("btn-battle-copy-link") as HTMLButtonElement | null;
+  private readonly battleStage = document.getElementById("battle-stage") as HTMLDivElement | null;
+  private readonly battleCanvas = document.getElementById("battle-canvas") as HTMLCanvasElement | null;
+  private readonly battleOverlay = document.getElementById("battle-overlay") as HTMLDivElement | null;
+  private readonly battleStatusText = document.getElementById("battle-status-text") as HTMLDivElement | null;
   private readonly onlineToast = document.getElementById("online-toast") as HTMLDivElement | null;
   private readonly onlineToastText = document.getElementById("online-toast-text") as HTMLSpanElement | null;
   private readonly onlineToastClose = document.getElementById("online-toast-close") as HTMLButtonElement | null;
@@ -171,7 +195,13 @@ class CinemaApp {
   private demoManifest: DemoManifest | null = null;
   private activeDemoId: string | null = null;
   private activeGitHubRepo: string | null = null;
-  private activeSince = "";
+  private viewMode: "single" | "battle" = "single";
+  private activeWindow: TimeWindowPreset = "2026";
+  private activeSince = "2026-01-01";
+  private activeUntil = "2026-12-31";
+  private pendingComparePair: [string, string] | null = null;
+  private activeBattleRepos: [string, string] | null = null;
+  private battleComparison: BattleComparison | null = null;
   private isStaticMode = false;
   private isLoadingRepo = false;
   private toastTimer: number | null = null;
@@ -224,6 +254,17 @@ class CinemaApp {
       this.renderCurrentFrame();
       this.hideStatus();
 
+      if (this.pendingComparePair) {
+        const [repoA, repoB] = this.pendingComparePair;
+        this.pendingComparePair = null;
+        if (this.battleRepoAInput) this.battleRepoAInput.value = repoA;
+        if (this.battleRepoBInput) this.battleRepoBInput.value = repoB;
+        this.applyViewMode("battle", false);
+        void this.loadBattleRepos(repoA, repoB);
+      } else {
+        this.updateQuotaBadge();
+      }
+
       if (!this.isStaticMode) {
         window.addEventListener("pagehide", () => {
           navigator.sendBeacon?.("/api/shutdown");
@@ -234,6 +275,10 @@ class CinemaApp {
         this.setPlaying(false);
         await this.runExport(true);
         return;
+      }
+
+      if (this.viewMode === "battle") {
+        this.setPlaying(false);
       }
 
       this.lastRafTime = performance.now();
@@ -251,12 +296,20 @@ class CinemaApp {
   private async loadInitialTimeline(params: URLSearchParams): Promise<TimelineApiResponse> {
     const requestedDemoId = params.get("demo");
     const requestedRepo = params.get("repo");
+    const requestedCompare = parseCompareParam(params.get("compare"));
+    const requestedWindow = parseTimeWindowPreset(params.get("window"));
     const requestedSince = params.get("since");
+    const requestedUntil = params.get("until");
     const requestedAspect = params.get("aspect");
+    const requestedTheme = params.get("theme");
     const validAspect: AspectRatio = requestedAspect === "9:16" ? "9:16" : "16:9";
+    const validTheme: CinemaTheme =
+      requestedTheme === "cyber-amber" || requestedTheme === "nord-frost"
+        ? requestedTheme
+        : "obsidian";
 
     // Always probe loopback /api/timeline first so local CLI stays strictly offline with zero external requests.
-    if (!requestedDemoId) {
+    if (!requestedDemoId && !requestedCompare) {
       try {
         const res = await fetch("/api/timeline", { cache: "no-store" });
         const contentType = res.headers.get("content-type") ?? "";
@@ -268,12 +321,18 @@ class CinemaApp {
       }
     }
 
-    // Static showcase mode (GitHub Pages): enable online GitHub loader & bundled demos.
+    // Static showcase mode (GitHub Pages): enable online GitHub loader, Battle mode, & bundled demos.
     this.isStaticMode = true;
-    const normalizedDate = extractDateInputValue(requestedSince);
-    this.activeSince = normalizedDate;
-    if (this.ghSinceInput && normalizedDate) {
-      this.ghSinceInput.value = normalizedDate;
+    const initialPreset: TimeWindowPreset =
+      requestedWindow ?? (requestedSince || requestedUntil ? "custom" : "2026");
+    const resolvedWin = resolveTimeWindow(initialPreset, requestedSince, requestedUntil);
+    this.activeWindow = resolvedWin.preset;
+    this.activeSince = resolvedWin.since ?? "";
+    this.activeUntil = resolvedWin.until ?? "";
+    this.syncWindowUi();
+
+    if (requestedCompare) {
+      this.pendingComparePair = [requestedCompare[0].fullName, requestedCompare[1].fullName];
     }
 
     try {
@@ -285,23 +344,25 @@ class CinemaApp {
       this.demoManifest = null;
     }
 
-    if (requestedRepo) {
+    if (requestedRepo && !requestedCompare) {
       if (this.ghRepoInput) this.ghRepoInput.value = requestedRepo;
       this.showStatus(`Fetching ${requestedRepo} from GitHub…`);
       try {
         const ghResult = await loadGitHubRepoTimeline({
           repoInput: requestedRepo,
-          since: normalizedDate || undefined,
+          since: this.activeSince || undefined,
+          until: this.activeUntil || undefined,
           onProgress: (msg) => this.showStatus(msg),
         });
         this.activeGitHubRepo = ghResult.repoFullName;
         this.activeDemoId = null;
         if (this.ghRepoInput) this.ghRepoInput.value = ghResult.repoFullName;
+        this.updateQuotaBadge();
         this.showOnlineToast(this.formatGitHubSummary(ghResult), false);
         return {
           config: {
             aspect: validAspect,
-            theme: "obsidian",
+            theme: validTheme,
             noWatermark: false,
             serverExportEnabled: false,
           },
@@ -309,6 +370,7 @@ class CinemaApp {
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        this.updateQuotaBadge();
         this.showOnlineToast(msg, true);
       }
     }
@@ -336,7 +398,7 @@ class CinemaApp {
     return {
       config: {
         aspect: validAspect,
-        theme: "obsidian",
+        theme: validTheme,
         noWatermark: false,
         serverExportEnabled: false,
       },
@@ -344,14 +406,89 @@ class CinemaApp {
     };
   }
 
+  private getActiveWindowLabel(): string {
+    return resolveTimeWindow(this.activeWindow, this.activeSince, this.activeUntil).label;
+  }
+
+  private syncWindowUi(): void {
+    document.querySelectorAll<HTMLButtonElement>("[data-window-btn]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.windowBtn === this.activeWindow);
+    });
+    if (this.ghSinceInput) this.ghSinceInput.value = this.activeSince;
+    if (this.ghUntilInput) {
+      this.ghUntilInput.value = this.activeUntil;
+      this.ghUntilInput.classList.toggle("hidden", this.activeWindow !== "custom");
+    }
+  }
+
+  private applyWindowPreset(preset: TimeWindowPreset, reloadIfActive: boolean): void {
+    const resolved = resolveTimeWindow(
+      preset,
+      this.ghSinceInput?.value,
+      this.ghUntilInput?.value,
+    );
+    this.activeWindow = resolved.preset;
+    this.activeSince = resolved.since ?? "";
+    this.activeUntil = resolved.until ?? "";
+    this.syncWindowUi();
+    this.syncStaticShareUrl();
+
+    if (!reloadIfActive || this.isLoadingRepo || this.isExporting) return;
+    if (this.viewMode === "battle" && this.activeBattleRepos) {
+      void this.loadBattleRepos(this.activeBattleRepos[0], this.activeBattleRepos[1]);
+    } else if (this.viewMode === "single" && this.activeGitHubRepo) {
+      void this.loadGitHubRepoFromForm();
+    }
+  }
+
+  private updateQuotaBadge(): void {
+    if (!this.apiQuotaBadge) return;
+    const status = getGitHubRateLimitStatus();
+    const hasInputToken = Boolean(this.ghTokenInput?.value.trim());
+
+    this.apiQuotaBadge.classList.remove("quota-low", "quota-auth");
+
+    if (status.remaining !== null) {
+      const limitPart = status.limit !== null ? `/${status.limit}` : "";
+      const tag = status.authenticated ? " · PAT" : "";
+      this.apiQuotaBadge.textContent = `API ${status.remaining}${limitPart}${tag}`;
+      if (status.authenticated) {
+        this.apiQuotaBadge.classList.add("quota-auth");
+      } else if (status.remaining <= 15) {
+        this.apiQuotaBadge.classList.add("quota-low");
+      }
+      if (status.resetAtMs && status.resetAtMs > Date.now()) {
+        const mins = Math.max(1, Math.ceil((status.resetAtMs - Date.now()) / 60_000));
+        this.apiQuotaBadge.title = `GitHub API quota resets in ~${mins} min. Results are cached in RAM during this session.`;
+      } else {
+        this.apiQuotaBadge.title = "Results are cached in RAM during this session to save API quota.";
+      }
+      return;
+    }
+
+    if (hasInputToken) {
+      this.apiQuotaBadge.textContent = "PAT RAM-only";
+      this.apiQuotaBadge.classList.add("quota-auth");
+      this.apiQuotaBadge.title = "PAT stays strictly in RAM and is never saved or shared in URLs.";
+    } else {
+      this.apiQuotaBadge.textContent = "Anon 60/hr";
+      this.apiQuotaBadge.title =
+        "Unauthenticated GitHub API limit is 60 req/hr per IP. Paste an optional PAT (RAM only) for 5,000 req/hr.";
+    }
+  }
+
   private formatGitHubSummary(res: GitHubLoadResult): string {
-    const sec = (res.elapsedMs / 1000).toFixed(1);
+    const timing = res.fromCache ? "cached" : `${(res.elapsedMs / 1000).toFixed(1)}s`;
     const diffNote = res.treeSeeded
       ? `${res.detailedCommits} sampled diffs + repo tree`
       : `${res.detailedCommits} commit diffs`;
+    const capFlags: string[] = [];
+    if (res.truncatedByQuota) capFlags.push("quota guard");
+    else if (res.truncatedByPageLimit) capFlags.push("page cap");
+    const capNote = capFlags.length > 0 ? ` · ${capFlags.join(", ")}` : "";
     const limitNote =
       res.rateLimitRemaining !== null ? ` · API left: ${res.rateLimitRemaining}` : "";
-    return `Loaded ${res.repoFullName} (${res.commitsFetched} commits, ${diffNote}) in ${sec}s${limitNote}`;
+    return `Loaded ${res.repoFullName} (${res.commitsFetched} commits, ${diffNote}${capNote}) · ${timing}${limitNote}`;
   }
 
   private showOnlineToast(message: string, isError: boolean): void {
@@ -371,15 +508,197 @@ class CinemaApp {
     }
   }
 
-  private syncStaticShareUrl(): void {
-    if (!this.isStaticMode) return;
-    const share = buildShareUrl(window.location.href, {
+  private buildCurrentShareUrl(): string {
+    const includeDates = this.activeWindow === "2026" || this.activeWindow === "custom";
+    if (this.viewMode === "battle" && this.activeBattleRepos) {
+      return buildBattleShareUrl(window.location.href, {
+        repoA: this.activeBattleRepos[0],
+        repoB: this.activeBattleRepos[1],
+        window: this.activeWindow,
+        since: includeDates ? (this.activeSince || undefined) : undefined,
+        until: includeDates ? (this.activeUntil || undefined) : undefined,
+        theme: this.config.theme,
+      });
+    }
+    return buildShareUrl(window.location.href, {
       repo: this.activeGitHubRepo ?? undefined,
       demo: this.activeGitHubRepo ? undefined : (this.activeDemoId ?? undefined),
-      since: this.activeSince || undefined,
+      window: this.activeWindow,
+      since: includeDates ? (this.activeSince || undefined) : undefined,
+      until: includeDates ? (this.activeUntil || undefined) : undefined,
       aspect: this.config.aspect,
     });
-    window.history.replaceState(null, "", share);
+  }
+
+  private syncStaticShareUrl(): void {
+    if (!this.isStaticMode) return;
+    if (this.viewMode === "battle" && !this.activeBattleRepos) return;
+    window.history.replaceState(null, "", this.buildCurrentShareUrl());
+  }
+
+  private applyViewMode(mode: "single" | "battle", ensureLoaded = true): void {
+    this.viewMode = mode;
+    const isBattle = mode === "battle";
+    document.body.classList.toggle("battle-mode", isBattle);
+    document.querySelectorAll<HTMLButtonElement>("[data-mode-btn]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.modeBtn === mode);
+    });
+    this.singleRepoWrap?.classList.toggle("hidden", isBattle);
+    this.battleRepoWrap?.classList.toggle("hidden", !isBattle);
+    this.singleActions?.classList.toggle("hidden", isBattle);
+    this.battleActions?.classList.toggle("hidden", !isBattle);
+    this.viewportFrame.classList.toggle("hidden", isBattle);
+    this.battleStage?.classList.toggle("hidden", !isBattle);
+    if (this.btnGhLoad) {
+      this.btnGhLoad.textContent = isBattle ? "Compare" : "Generate";
+    }
+
+    if (isBattle) {
+      this.setPlaying(false);
+      if (this.battleComparison) {
+        this.renderBattleStage();
+      } else if (ensureLoaded) {
+        void this.loadBundledBattlePreview();
+      }
+      this.syncStaticShareUrl();
+    } else {
+      const { width, height } = getPreviewResolution(this.config.aspect, this.viewportFrame);
+      this.glEngine.resize(width, height);
+      this.hudRenderer.resize(width, height);
+      this.renderCurrentFrame();
+      this.syncStaticShareUrl();
+      this.setPlaying(true);
+    }
+  }
+
+  private async loadBundledBattlePreview(): Promise<void> {
+    const demos = this.demoManifest?.demos ?? [];
+    if (demos.length < 2) return;
+    const leftDemo = demos.find((d) => d.id === "mcp-ts-sdk") ?? demos[0];
+    const rightDemo = demos.find((d) => d.id === "aider") ?? demos[1];
+    this.showBattleOverlay(`Loading bundled preview (${leftDemo.label} vs ${rightDemo.label})…`);
+    try {
+      const [leftRes, rightRes] = await Promise.all([
+        fetch(`./demos/${leftDemo.file}`, { cache: "no-store" }),
+        fetch(`./demos/${rightDemo.file}`, { cache: "no-store" }),
+      ]);
+      if (!leftRes.ok || !rightRes.ok) throw new Error("Failed to load demo comparison JSON.");
+      const [leftPayload, rightPayload] = (await Promise.all([
+        leftRes.json(),
+        rightRes.json(),
+      ])) as [TimelinePayload, TimelinePayload];
+      this.battleComparison = buildBattleComparison(leftPayload, rightPayload, 24);
+      this.activeBattleRepos = null;
+      this.hideBattleOverlay();
+      this.renderBattleStage();
+      this.showOnlineToast(
+        `Preview: ${leftDemo.label} vs ${rightDemo.label} — enter two public repos above to compare live.`,
+        false,
+      );
+    } catch (err) {
+      this.hideBattleOverlay();
+      this.showOnlineToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  private showBattleOverlay(text: string): void {
+    if (this.battleStatusText) this.battleStatusText.textContent = text;
+    this.battleOverlay?.classList.remove("hidden");
+  }
+
+  private hideBattleOverlay(): void {
+    this.battleOverlay?.classList.add("hidden");
+  }
+
+  private renderBattleStage(): void {
+    if (!this.battleCanvas || !this.battleStage || !this.battleComparison) return;
+    const rect = this.battleStage.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.min(1920, Math.max(1270, Math.round((rect.width || 1280) * dpr)));
+    const height = Math.round((width * 9) / 16);
+    if (this.battleCanvas.width !== width || this.battleCanvas.height !== height) {
+      this.battleCanvas.width = width;
+      this.battleCanvas.height = height;
+    }
+    const ctx = this.battleCanvas.getContext("2d");
+    if (!ctx) return;
+    renderBattleCanvas(ctx, width, height, this.battleComparison, {
+      theme: this.config.theme,
+      noWatermark: this.config.noWatermark,
+      windowLabel: this.activeBattleRepos ? this.getActiveWindowLabel() : "BUNDLED SHOWCASE",
+    });
+  }
+
+  private async loadBattleRepos(repoAInput: string, repoBInput: string): Promise<void> {
+    if (!this.isStaticMode || this.isExporting || this.isLoadingRepo) return;
+    const repoA = repoAInput.trim();
+    const repoB = repoBInput.trim();
+    if (!repoA || !repoB) {
+      this.showOnlineToast('Enter two public GitHub repos (e.g. "vuejs/core" and "facebook/react").', true);
+      return;
+    }
+    const memoryToken = this.ghTokenInput?.value.trim() ?? "";
+    const hasToken = memoryToken.length > 0;
+    const sinceInput = this.activeSince || extractDateInputValue(this.ghSinceInput?.value);
+    const untilInput = this.activeWindow === "custom"
+      ? extractDateInputValue(this.ghUntilInput?.value)
+      : this.activeUntil;
+
+    this.isLoadingRepo = true;
+    if (this.btnGhLoad) this.btnGhLoad.disabled = true;
+    this.showBattleOverlay(`Comparing ${repoA} vs ${repoB}…`);
+
+    try {
+      const [resA, resB] = await Promise.all([
+        loadGitHubRepoTimeline({
+          repoInput: repoA,
+          since: sinceInput || undefined,
+          until: untilInput || undefined,
+          token: memoryToken || undefined,
+          preferLeanQuota: !hasToken,
+          onProgress: (msg) => this.showBattleOverlay(msg),
+        }),
+        loadGitHubRepoTimeline({
+          repoInput: repoB,
+          since: sinceInput || undefined,
+          until: untilInput || undefined,
+          token: memoryToken || undefined,
+          preferLeanQuota: !hasToken,
+          onProgress: (msg) => this.showBattleOverlay(msg),
+        }),
+      ]);
+
+      this.activeBattleRepos = [resA.repoFullName, resB.repoFullName];
+      this.battleComparison = buildBattleComparison(resA.payload, resB.payload, 24);
+      if (this.battleRepoAInput) this.battleRepoAInput.value = resA.repoFullName;
+      if (this.battleRepoBInput) this.battleRepoBInput.value = resB.repoFullName;
+      document.title = `commit-cinema — ${resA.repoFullName} vs ${resB.repoFullName}`;
+
+      this.updateQuotaBadge();
+      this.syncStaticShareUrl();
+      this.hideBattleOverlay();
+      this.renderBattleStage();
+
+      const cacheTag =
+        resA.fromCache && resB.fromCache
+          ? " · cached"
+          : resA.fromCache || resB.fromCache
+            ? " · partial cache"
+            : "";
+      const rem = resB.rateLimitRemaining ?? resA.rateLimitRemaining;
+      const remTag = rem !== null ? ` · API left: ${rem}` : "";
+      this.showOnlineToast(
+        `Battle ready: ${resA.repoFullName} (${resA.commitsFetched} commits) vs ${resB.repoFullName} (${resB.commitsFetched} commits)${cacheTag}${remTag}`,
+        false,
+      );
+    } catch (err) {
+      this.updateQuotaBadge();
+      this.hideBattleOverlay();
+      this.showOnlineToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      this.isLoadingRepo = false;
+      if (this.btnGhLoad) this.btnGhLoad.disabled = false;
+    }
   }
 
   private async loadGitHubRepoFromForm(): Promise<void> {
@@ -390,7 +709,12 @@ class CinemaApp {
       this.ghRepoInput?.focus();
       return;
     }
-    const sinceInput = this.ghSinceInput?.value.trim() ?? "";
+    const sinceInput = extractDateInputValue(this.ghSinceInput?.value);
+    const untilInput = this.activeWindow === "custom"
+      ? extractDateInputValue(this.ghUntilInput?.value)
+      : this.activeUntil;
+    this.activeSince = sinceInput;
+    this.activeUntil = untilInput;
     // Keep PAT strictly in memory for this request only — never persist or write to URL.
     const memoryToken = this.ghTokenInput?.value.trim() ?? "";
 
@@ -404,6 +728,7 @@ class CinemaApp {
       const ghResult = await loadGitHubRepoTimeline({
         repoInput,
         since: sinceInput || undefined,
+        until: untilInput || undefined,
         token: memoryToken || undefined,
         onProgress: (msg) => this.showStatus(msg),
       });
@@ -411,13 +736,13 @@ class CinemaApp {
       this.timeline = ghResult.payload;
       this.activeGitHubRepo = ghResult.repoFullName;
       this.activeDemoId = null;
-      this.activeSince = extractDateInputValue(sinceInput);
       if (this.ghRepoInput) this.ghRepoInput.value = ghResult.repoFullName;
 
       document.title = `commit-cinema — ${this.timeline.meta.repoName}`;
       this.sim = new CinemaSimulation(this.timeline, this.config.aspect);
       this.populateMilestoneTicks();
       this.renderDemoSwitcher();
+      this.updateQuotaBadge();
       this.syncStaticShareUrl();
       this.sim.stepFrame();
       this.renderCurrentFrame();
@@ -426,6 +751,7 @@ class CinemaApp {
       this.setPlaying(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      this.updateQuotaBadge();
       this.hideStatus();
       this.showOnlineToast(msg, true);
       if (wasPlaying) this.setPlaying(true);
@@ -435,21 +761,25 @@ class CinemaApp {
     }
   }
 
-  private async downloadPoster(aspect: AspectRatio): Promise<void> {
+  private async downloadPoster(aspect: AspectRatio, variant: PosterVariant = "poster"): Promise<void> {
     if (this.isExporting) return;
     this.isExporting = true;
     const wasPlaying = this.playing;
     this.setPlaying(false);
-    this.showStatus(`Rendering ${aspect} Year-in-Code poster…`);
+    const label = variant === "social-card" ? "1270×760 social card" : `${aspect} poster`;
+    this.showStatus(`Rendering ${label}…`);
     try {
       const poster = await exportSummaryPosterPng({
         timeline: this.timeline,
         aspect,
         theme: this.config.theme,
         noWatermark: this.config.noWatermark,
+        variant,
+        windowLabel: this.activeGitHubRepo ? this.getActiveWindowLabel() : undefined,
       });
       const safeRepo = this.timeline.meta.repoName.replace(/[^a-zA-Z0-9._-]+/g, "-") || "commit-cinema";
-      const filename = `${safeRepo}-${aspect.replace(":", "x")}-year-in-code.png`;
+      const suffix = variant === "social-card" ? "1270x760-card" : `${aspect.replace(":", "x")}-year-in-code`;
+      const filename = `${safeRepo}-${suffix}.png`;
       triggerBrowserDownload(poster.buffer, "image/png", filename);
       this.hideStatus();
       this.showOnlineToast(`Downloaded ${filename}`, false);
@@ -460,6 +790,37 @@ class CinemaApp {
     } finally {
       this.isExporting = false;
       if (wasPlaying) this.setPlaying(true);
+    }
+  }
+
+  private async downloadBattlePoster(variant: BattleExportVariant): Promise<void> {
+    if (this.isExporting || !this.battleComparison) return;
+    this.isExporting = true;
+    const label = variant === "social-card" ? "1270×760 Battle card" : "16:9 Battle poster";
+    this.showBattleOverlay(`Rendering ${label}…`);
+    try {
+      const result = await exportBattlePosterPng({
+        comparison: this.battleComparison,
+        theme: this.config.theme,
+        noWatermark: this.config.noWatermark,
+        variant,
+        windowLabel: this.activeBattleRepos ? this.getActiveWindowLabel() : "BUNDLED SHOWCASE",
+      });
+      const slugA = this.battleComparison.left.repoName.replace(/[^a-zA-Z0-9._-]+/g, "-");
+      const slugB = this.battleComparison.right.repoName.replace(/[^a-zA-Z0-9._-]+/g, "-");
+      const suffix = variant === "social-card" ? "1270x760-battle-card" : "16x9-battle";
+      const filename = `${slugA}-vs-${slugB}-${suffix}.png`;
+      triggerBrowserDownload(result.buffer, "image/png", filename);
+      this.hideBattleOverlay();
+      this.showOnlineToast(`Downloaded ${filename}`, false);
+    } catch (err) {
+      this.hideBattleOverlay();
+      this.showOnlineToast(
+        `Battle export failed: ${err instanceof Error ? err.message : String(err)}`,
+        true,
+      );
+    } finally {
+      this.isExporting = false;
     }
   }
 
@@ -594,7 +955,12 @@ class CinemaApp {
       btn.classList.toggle("active", btn.dataset.themeBtn === theme);
     });
 
-    this.renderCurrentFrame();
+    if (this.viewMode === "battle" && this.battleComparison) {
+      this.renderBattleStage();
+      this.syncStaticShareUrl();
+    } else {
+      this.renderCurrentFrame();
+    }
   }
 
   private setPlaying(next: boolean): void {
@@ -719,7 +1085,50 @@ class CinemaApp {
 
     this.ghForm?.addEventListener("submit", (e) => {
       e.preventDefault();
-      void this.loadGitHubRepoFromForm();
+      if (this.viewMode === "battle") {
+        void this.loadBattleRepos(
+          this.battleRepoAInput?.value ?? "",
+          this.battleRepoBInput?.value ?? "",
+        );
+      } else {
+        void this.loadGitHubRepoFromForm();
+      }
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-mode-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (this.isExporting || this.isLoadingRepo) return;
+        const val = btn.dataset.modeBtn;
+        if ((val === "single" || val === "battle") && val !== this.viewMode) {
+          this.applyViewMode(val, true);
+        }
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-window-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (this.isExporting) return;
+        const preset = parseTimeWindowPreset(btn.dataset.windowBtn);
+        if (preset) {
+          this.applyWindowPreset(preset, preset !== "custom");
+        }
+      });
+    });
+
+    this.ghSinceInput?.addEventListener("change", () => {
+      this.activeWindow = "custom";
+      this.activeSince = extractDateInputValue(this.ghSinceInput?.value);
+      this.syncWindowUi();
+    });
+
+    this.ghUntilInput?.addEventListener("change", () => {
+      this.activeWindow = "custom";
+      this.activeUntil = extractDateInputValue(this.ghUntilInput?.value);
+      this.syncWindowUi();
+    });
+
+    this.ghTokenInput?.addEventListener("input", () => {
+      this.updateQuotaBadge();
     });
 
     this.onlineToastClose?.addEventListener("click", () => {
@@ -731,24 +1140,37 @@ class CinemaApp {
     });
 
     this.btnPoster16x9?.addEventListener("click", () => {
-      void this.downloadPoster("16:9");
+      void this.downloadPoster("16:9", "poster");
     });
 
     this.btnPoster9x16?.addEventListener("click", () => {
-      void this.downloadPoster("9:16");
+      void this.downloadPoster("9:16", "poster");
     });
 
-    this.btnCopyLink?.addEventListener("click", () => {
-      const share = buildShareUrl(window.location.href, {
-        repo: this.activeGitHubRepo ?? undefined,
-        demo: this.activeGitHubRepo ? undefined : (this.activeDemoId ?? undefined),
-        since: this.ghSinceInput?.value.trim() || this.activeSince || undefined,
-        aspect: this.config.aspect,
-      });
-      void copyTextToClipboard(share).then((ok) => {
-        flashButtonLabel(this.btnCopyLink, ok ? "Copied!" : "Failed");
-      });
+    this.btnCardPh?.addEventListener("click", () => {
+      void this.downloadPoster("16:9", "social-card");
     });
+
+    this.btnBattle16x9?.addEventListener("click", () => {
+      void this.downloadBattlePoster("poster");
+    });
+
+    this.btnBattlePh?.addEventListener("click", () => {
+      void this.downloadBattlePoster("social-card");
+    });
+
+    const handleCopyShareLink = (btn: HTMLButtonElement | null): void => {
+      if (this.viewMode === "battle" && !this.activeBattleRepos) {
+        this.showOnlineToast("Compare two live GitHub repos first to generate a shareable Battle link.", true);
+        return;
+      }
+      void copyTextToClipboard(this.buildCurrentShareUrl()).then((ok) => {
+        flashButtonLabel(btn, ok ? "Copied!" : "Failed");
+      });
+    };
+
+    this.btnCopyLink?.addEventListener("click", () => handleCopyShareLink(this.btnCopyLink));
+    this.btnBattleCopyLink?.addEventListener("click", () => handleCopyShareLink(this.btnBattleCopyLink));
 
     this.btnCopyYaml?.addEventListener("click", () => {
       const yaml = buildGitHubActionYaml({
@@ -795,7 +1217,7 @@ class CinemaApp {
     });
 
     window.addEventListener("keydown", (e) => {
-      if (this.isExporting) return;
+      if (this.isExporting || this.viewMode === "battle") return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
@@ -812,6 +1234,10 @@ class CinemaApp {
 
     window.addEventListener("resize", () => {
       if (this.isExporting) return;
+      if (this.viewMode === "battle") {
+        this.renderBattleStage();
+        return;
+      }
       const { width, height } = getPreviewResolution(this.config.aspect, this.viewportFrame);
       this.glEngine.resize(width, height);
       this.hudRenderer.resize(width, height);
